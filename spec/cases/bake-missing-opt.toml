@@ -1,0 +1,3 @@
+bin.name = "s2fm"
+args = ["bake", "probe.dmx", "baked.dmx", "--clip", "ability_masterwork"]
+status.code = 64

@@ -1,0 +1,4 @@
+bin.name = "s2fm"
+args = ["keys", "probe.dmx", "artist1", "pelvis"]
+status.code = 0
+fs.sandbox = true

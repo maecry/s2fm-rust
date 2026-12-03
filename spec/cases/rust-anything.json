@@ -1,0 +1,6 @@
+{
+  "schema": "rust-anything/app-cases@1",
+  "name": "s2fm",
+  "run": [],
+  "timeout_secs": 30
+}

@@ -1,0 +1,8 @@
+target/
+# Valve binaries and IDA work: local only
+re/*.exe
+re/*.dll
+re/*.i64
+re/*.decomp.c
+re/*.strings.txt
+re/*.log

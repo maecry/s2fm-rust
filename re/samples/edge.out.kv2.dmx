@@ -1,0 +1,70 @@
+<!-- dmx encoding keyvalues2 4 format sfm_session 22 -->
+"DmElement"
+{
+	"id" "elementid" "11111111-2222-3333-4444-555555555555"
+	"name" "string" "root \"q\" back\\slash\ttab"
+	"blob" "binary" 
+	"
+		000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F2021222324252627
+		28292A2B2C2D2E2F303132333435363738393A3B3C3D3E3F404142434445464748494A4B4C4D4E4F
+		50515253545556575859
+	"
+	"f1" "float" "1000000015047466219876688855040"
+	"f2" "float" "0.0000001"
+	"f3" "float" "0"
+	"f4" "float" "123456792"
+	"f5" "float" "0.1000000015"
+	"f6" "float" "-3.5"
+	"f7" "float" "0"
+	"u" "uint64" "0xffffffffffffffff"
+	"t1" "time" "-0.0001"
+	"t2" "time" "1.2346"
+	"v2" "vector2" "1 2"
+	"v4" "vector4" "1 2 3 4"
+	"qa" "qangle" "10 20 30"
+	"m" "matrix" 
+	"
+		1 0 0 0
+		0 1 0 0
+		0 0 1 0
+		0 0 0 1
+	"
+	"c" "color" "1 2 3 4"
+	"i" "int" "-5"
+	"b8" "uint8" "200"
+	"refs" "element_array" 
+	[
+		"element" "",
+		"DmElement"
+		{
+			"id" "elementid" "21111111-2222-3333-4444-555555555555"
+			"name" "string" "child"
+			"x" "int" "1"
+		}
+	]
+	"one" "DmElement"
+	{
+		"id" "elementid" "31111111-2222-3333-4444-555555555555"
+		"name" "string" "solo"
+	}
+
+	"sa" "string_array" 
+	[
+		"a",
+		"b\nc"
+	]
+	"fa" "float_array" 
+	[
+		"1.5",
+		"2"
+	]
+	"ba" "binary_array" 
+	[
+		"
+			0A0B
+		",
+		"
+		"
+	]
+}
+

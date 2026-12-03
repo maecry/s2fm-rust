@@ -1,0 +1,20 @@
+<!-- dmx encoding keyvalues2 4 format sfm_session 22 -->
+"DmeQuaternionLogLayer"
+{
+	"id" "elementid" "91e1bc69-72f9-4faf-bb86-479613bf7b57"
+	"name" "string" "quaternion log"
+	"times" "time_array"
+	[
+		"0.0000"
+	]
+	"curvetypes" "int_array"
+	[
+	]
+	"values" "quaternion_array"
+	[
+		"0 0 0.9238795638 -0.3826833963"
+	]
+	"compressed" "binary"
+	"
+	"
+}

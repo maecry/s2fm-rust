@@ -1,0 +1,12 @@
+{
+  "duration": 6,
+  "heroes": [
+    { "animset": "artist1", "gltf": "masterwork.glb", "position": [0, 0, 0],
+      "motion": [
+        { "t": 0, "position": [-355.66, -355.66, 315.42], "yaw": -135 },
+        { "t": 2, "position": [-300, -355.66, 315.42], "yaw": -90 },
+        { "t": 6, "position": [-200, -355.66, 315.42] }
+      ],
+      "clips": [ { "clip": "ability_masterwork", "at": 1, "until": 5 } ] }
+  ]
+}

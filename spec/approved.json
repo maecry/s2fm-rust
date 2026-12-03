@@ -1,0 +1,89 @@
+{
+  "schema": "rust-anything/spec-approved@1",
+  "cases": {
+    "bad-file": {
+      "hash": "c3d1a4ceb0e3dd2851ba3ac74c8e4cb32e5cc5443d7865359d7a316d175f9f34",
+      "at": "2026-12-02T04:46:04Z"
+    },
+    "bake": {
+      "hash": "6340418a14b526078a878c43e3081489e55ddeb4c26c2be2a563d4604352ba2d",
+      "at": "2026-12-02T05:13:11Z"
+    },
+    "bake-full-name": {
+      "hash": "31a28862e72974a59327d29e2f73a440992bb5c10e88ed1f189a2a2fe104bb13",
+      "at": "2026-12-02T05:13:11Z"
+    },
+    "bake-missing-opt": {
+      "hash": "e342be2715c5ef80574ce59160e5ae0fce82d0e216774f1f9446933163779fda",
+      "at": "2026-12-02T05:24:16Z"
+    },
+    "bake-no-animset": {
+      "hash": "52531110aa1ae4047781d4387752d520d9853f30ebdc5ff4fbf332757badbba5",
+      "at": "2026-12-02T05:13:11Z"
+    },
+    "bake-no-clip": {
+      "hash": "8605ea73059c151c3dabce69d176aefb4c5fe23b3c036b9c70b6b5455283aabf",
+      "at": "2026-12-02T05:13:11Z"
+    },
+    "bake-no-gltf": {
+      "hash": "5515b22afe214d3b299459354b60bea88bee6299fda0d48e282ccb7d0cc0c3e9",
+      "at": "2026-12-02T05:13:11Z"
+    },
+    "bake-not-glb": {
+      "hash": "70f7fe077e30fc9d201eb4fe8d275171e5c1a8554491c6c60dff30cb82371253",
+      "at": "2026-12-02T05:13:11Z"
+    },
+    "info": {
+      "hash": "58060c5aade4be80507858c89333a3cc72eef64696e8e7ae320c9643ef9b7b99",
+      "at": "2026-12-02T04:46:04Z"
+    },
+    "keys-baked": {
+      "hash": "19e8b1cb456dfa788cedd8401e3ee1578be4481e303f7ba997eda045c5c195e0",
+      "at": "2026-12-02T05:13:11Z"
+    },
+    "keys-no-bone": {
+      "hash": "a230ddfca599f076a26364adc97b7bb6c4ac731125e3718f00f765ed5e01c0bc",
+      "at": "2026-12-02T05:13:11Z"
+    },
+    "keys-rest": {
+      "hash": "453e4ca0dace491074e28611d1c9eccef4738ff2816522b89e6e26500fdd52af",
+      "at": "2026-12-02T05:13:11Z"
+    },
+    "missing": {
+      "hash": "5b4b08ab18499b5ccdd14e515e683c4e87eba3adb05fce447c56bdc968b2085f",
+      "at": "2026-12-02T04:46:04Z"
+    },
+    "shot": {
+      "hash": "49f580d02e3ce3320249cee9830945f20ceeb91126252a4c95e19df36ee75cdb",
+      "at": "2026-12-02T05:24:16Z"
+    },
+    "shot-bad-json": {
+      "hash": "34c63ca92aee7ff28e404fc085b02bd746dc3322f0cd37362bf26f241e2d234b",
+      "at": "2026-12-02T05:24:16Z"
+    },
+    "shot-motion": {
+      "hash": "553ec70414e08a613d18653d70b38c52f2a0ea3461745689331563210b90f952",
+      "at": "2026-12-02T06:46:28Z"
+    },
+    "shot-no-animset": {
+      "hash": "bbfdb9f33c2f133c2719c9af350085c8a60771f506e8f075c1634f7df8f6b85e",
+      "at": "2026-12-02T05:24:16Z"
+    },
+    "shot-resolution": {
+      "hash": "f089457f7e1f735c1d8312113218c2d977a212f9f3f31c2706fdfc69a18be40a",
+      "at": "2026-12-02T07:09:22Z"
+    },
+    "to-binary": {
+      "hash": "8eb6521ddc365a219871aacdbc95859b20d6df622848028af1cfe0840ace2600",
+      "at": "2026-12-02T04:46:04Z"
+    },
+    "to-kv2": {
+      "hash": "2ba26ae9dfd3363c5951f1c158132622712773f36beff97b89b918e47efd6334",
+      "at": "2026-12-02T04:46:04Z"
+    },
+    "usage": {
+      "hash": "dc8b6dcafaad71db5e2aa2895bd275af52a7fea93439140e9481c9a1ab519cee",
+      "at": "2026-12-02T05:24:16Z"
+    }
+  }
+}

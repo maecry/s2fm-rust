@@ -1,0 +1,9 @@
+<!-- dmx encoding keyvalues2 4 format sfm_session 22 -->
+"DmElement"
+{
+	"id" "elementid" "11111111-2222-3333-4444-555555555555"
+	"name" "string" "it\'s \? ok \v\b\f\a\r é"
+	"f" "float" "-0"
+	"g" "float" "0.00001"
+}
+

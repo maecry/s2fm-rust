@@ -1,0 +1,3 @@
+bin.name = "s2fm"
+args = ["info", "nope.dmx"]
+status.code = 1

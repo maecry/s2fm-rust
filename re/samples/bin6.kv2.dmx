@@ -1,0 +1,14 @@
+<!-- dmx encoding keyvalues2 4 format sfm_session 22 -->
+"DmElement"
+{
+	"id" "elementid" "11111111-2222-3333-4444-555555555555"
+	"name" "string" "root"
+	"blob" "binary"
+	"
+	A1B2C3
+	"
+	"blob2" "binary"
+	"
+	"
+	"after" "int" "7"
+}

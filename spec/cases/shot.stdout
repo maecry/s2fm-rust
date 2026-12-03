@@ -1,0 +1,6 @@
+shot1: 4.0000 s on maps/dl_midtown.vmap
+camera  -500 -500 500  orientation -0.1159168929 0.2798481286 0.364705205 0.8804762363  fov 50
+artist1  -355.6600036621 -355.6600036621 315.4200134277  orientation 0 0 -0.9238795042 0.3826834261
+  baked ability_masterwork (1.6667 s) at 1.0000: 233 bones, 10 scale tracks ignored
+  baked ability_masterwork (1.6667 s) at 2.5000: 233 bones, 10 scale tracks ignored
+artist_ultimate_geyser_individual1  -355.6600036621 -355.6600036621 315.4200134277  on 1.8000 to 4.0000

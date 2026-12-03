@@ -1,0 +1,4 @@
+bin.name = "s2fm"
+args = ["convert", "probe.kv2.dmx", "probe.dmx", "--to", "binary"]
+status.code = 0
+fs.sandbox = true

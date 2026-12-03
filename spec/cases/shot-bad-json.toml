@@ -1,0 +1,4 @@
+bin.name = "s2fm"
+args = ["shot", "probe.dmx", "out.dmx", "shot.json"]
+status.code = 2
+fs.sandbox = true

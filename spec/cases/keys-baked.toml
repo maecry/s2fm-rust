@@ -1,0 +1,4 @@
+bin.name = "s2fm"
+args = ["keys", "baked.dmx", "artist1", "root_motion", "pelvis"]
+status.code = 0
+fs.sandbox = true

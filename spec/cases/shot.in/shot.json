@@ -1,0 +1,12 @@
+{
+  "map": "maps/dl_midtown.vmap",
+  "duration": 4,
+  "camera": { "position": [-500, -500, 500], "look_at": [0, 0, 0], "fov": 50 },
+  "heroes": [
+    { "animset": "artist1", "gltf": "masterwork.glb", "position": [-355.66, -355.66, 315.42], "yaw": -135,
+      "clips": [ { "clip": "ability_masterwork", "at": 1 }, { "clip": "ability_masterwork", "at": 2.5 } ] }
+  ],
+  "particles": [
+    { "animset": "artist_ultimate_geyser_individual1", "position": [-355.66, -355.66, 315.42], "start": 1.8, "stop": 4 }
+  ]
+}

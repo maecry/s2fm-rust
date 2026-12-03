@@ -1,0 +1,8 @@
+session  probe
+format   sfm_session 22 (binary 9)
+map      maps/dl_midtown.vmap
+fps      60
+shot     shot1  start 0.0000  duration 60.0000  camera camera1  fov 45
+  animset  artist1  models/heroes_wip/artist/artist.vmdl
+  animset  artist_ultimate_geyser_individual1  particles/abilities/artist/artist_ultimate_geyser_individual.vpcf
+elements 2277

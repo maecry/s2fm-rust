@@ -1,0 +1,4 @@
+bin.name = "s2fm"
+args = ["bake", "probe.dmx", "baked.dmx", "--gltf", "nope.glb", "--clip", "ability_masterwork", "--animset", "artist1"]
+status.code = 1
+fs.sandbox = true
