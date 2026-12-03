@@ -6,7 +6,8 @@ const USAGE: &str = "usage: s2fm convert <in.dmx> <out.dmx> [--to binary|kv2]
        s2fm info <session.dmx>
        s2fm bake <in.dmx> <out.dmx> --gltf <file.glb> --clip <name> --animset <name> [--at <seconds>]
        s2fm keys <session.dmx> <animset> <bone>...
-       s2fm shot <template.dmx> <out.dmx> <shot.json>";
+       s2fm shot <template.dmx> <out.dmx> <shot.json>
+       s2fm render <session.dmx> <out-dir> --assets <dir> [--check]";
 
 enum Fail {
     Usage,
@@ -85,6 +86,7 @@ fn run(args: &[String]) -> Result<(), Fail> {
             print!("{summary}");
             Ok(())
         }
+        ["render", file, out, rest @ ..] => render(file, out, rest),
         ["keys", file, set, bones @ ..] if !bones.is_empty() => {
             let doc = load(file)?;
             print!(
@@ -128,6 +130,52 @@ fn run(args: &[String]) -> Result<(), Fail> {
         }
         _ => Err(Fail::Usage),
     }
+}
+
+/// `s2fm render`: with --check, prints the frames and camera; otherwise draws the frames as
+/// `<out>/test%04d.jpeg`, the names SFM's movie export writes.
+fn render(file: &str, out: &str, rest: &[&str]) -> Result<(), Fail> {
+    let (assets, check) = match rest {
+        ["--assets", a] => (*a, false),
+        ["--assets", a, "--check"] | ["--check", "--assets", a] => (*a, true),
+        _ => return Err(Fail::Usage),
+    };
+    let doc = load(file)?;
+    if check {
+        print!(
+            "{}",
+            s2fm::timeline::check(&doc).map_err(|e| Fail::Bad(file.into(), e))?
+        );
+        return Ok(());
+    }
+    draw(
+        &doc,
+        file,
+        std::path::Path::new(out),
+        std::path::Path::new(assets),
+    )
+}
+
+#[cfg(feature = "render")]
+fn draw(
+    doc: &Doc,
+    file: &str,
+    out: &std::path::Path,
+    assets: &std::path::Path,
+) -> Result<(), Fail> {
+    std::fs::create_dir_all(out)
+        .map_err(|e| Fail::Open(out.display().to_string(), format!("cannot write: {e}")))?;
+    let summary = s2fm::render::render(doc, out, assets).map_err(|e| Fail::Bad(file.into(), e))?;
+    println!("{summary}");
+    Ok(())
+}
+
+#[cfg(not(feature = "render"))]
+fn draw(_: &Doc, file: &str, _: &std::path::Path, _: &std::path::Path) -> Result<(), Fail> {
+    Err(Fail::Bad(
+        file.into(),
+        "this s2fm was built without the render feature".into(),
+    ))
 }
 
 fn child<'a>(doc: &'a Doc, e: &Element, attr: &str) -> Option<&'a Element> {

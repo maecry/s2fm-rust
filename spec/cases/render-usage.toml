@@ -1,0 +1,4 @@
+bin.name = "s2fm"
+args = ["render", "cam.dmx", "frames"]
+status.code = 64
+fs.sandbox = true

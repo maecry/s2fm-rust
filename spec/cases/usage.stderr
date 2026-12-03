@@ -3,3 +3,4 @@ usage: s2fm convert <in.dmx> <out.dmx> [--to binary|kv2]
        s2fm bake <in.dmx> <out.dmx> --gltf <file.glb> --clip <name> --animset <name> [--at <seconds>]
        s2fm keys <session.dmx> <animset> <bone>...
        s2fm shot <template.dmx> <out.dmx> <shot.json>
+       s2fm render <session.dmx> <out-dir> --assets <dir> [--check]

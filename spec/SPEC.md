@@ -5,6 +5,7 @@ short-video-maker pipeline needs, so sessions can be read, checked and written b
 instead of by hand in the SFM editor.
 
 - **Version 1:** reads and writes SFM's session files (DMX). It converts between the binary form SFM saves and the readable keyvalues2 text form, byte for byte the same as Valve's `dmxconvert.exe`, and prints a summary of a session.
+- **Version 3:** draws a session's shot to JPEG frames on the GPU (`render`), so the pipeline doesn't need SFM to make plates. Built only with the `render` cargo feature.
 - **Version 2:** bakes a hero animation clip from our glTF exports into a session, so ability animations that SFM can't import (AnimGraph2 `.vnmclip`) play in SFM. It also prints a bone's keys, to check the result.
 
 The pipeline (or a person) runs it; DMX and glTF files go in, DMX files or text come out.
@@ -42,6 +43,10 @@ CDmSerializerKeyValues2) and checked against files SFM wrote; see `re/`.
       - `position` defaults to the origin.
     - `particles`: `[{animset, position, start, stop}]`
     - `resolution`: `[width, height]` in pixels (optional)
+- `s2fm render <session.dmx> <out-dir> --assets <dir> [--check]`
+  - Reads a session, normally one `s2fm shot` made and render_shots.py padded.
+  - `--assets` is short-video-maker's `assets/` folder: the map comes from the glTF exports under `deadlock/maps/<map>/` (as the editor's preview picks them) and its look from `lights.json` there.
+  - `--check` prints the frames and the camera without drawing them; it needs no GPU and no assets.
 
 ## Outputs
 
@@ -106,6 +111,16 @@ CDmSerializerKeyValues2) and checked against files SFM wrote; see `re/`.
     - Its emitting, visible and simulating channels are off, then on from `start` to `stop`, then off. The switch takes one tick each way.
   - Ids: every element gets a new id, derived from the output file's name and its old id. This keeps the shot from colliding with its template inside SFM.
   - Output: prints one summary line per item, then exits 0.
+- **render**
+  - Frames: the shot's duration × the render frame rate, rounded. Frame k is shot time `offset − start + k / fps` of the shot clip's time frame, as SFM's movie export renders it (the padded frames included).
+  - Size: the render settings' width × height.
+  - Camera at a shot time: each attribute (the camera transform's position and orientation, the camera's fieldOfView) comes from the channel that drives it, its log sampled linearly between keys and held before the first and after the last; orientations take the shorter way and are renormalized.
+    - A channel with no keys that copies a `lerp(value, lo, hi)` expression operator (SFM's scaled controls, the camera's field of view) gets `lo + (hi − lo) × value`, value sampled the same way.
+    - No channel: the attribute's own value.
+    - fieldOfView is horizontal, in degrees.
+  - `--check` prints `<n> frames at <fps> fps from shot time <t>, <w>x<h>, map <map>`, then per frame `<k> <t>  position x y z  orientation x y z w  fov f` (k 4 digits, times 4 decimals, the rest 3), and exits 0.
+  - Drawing writes `<out-dir>/test%04d.jpeg` from 0 (the names SFM's export writes, so render_shots.py handles both the same), prints one summary line (frames, size, files, triangles, textures, load and draw times) and exits 0.
+  - Drawing: the map's opaque, cut-out and see-through materials with their base colour, normal, ORM and emissive textures, one sun (light_environment) and a sky/ground ambient term, fog, and the map's tone curve; 4× antialiasing. Images are judged by eye against SFM; there is no pixel test.
 - **keys**
   - For each bone, prints:
     `<animset> <bone> position: <n> keys`, then `  <shot time>  x y z` per key, then the same for `orientation` with `x y z w`.
@@ -122,6 +137,7 @@ Every error goes to stderr as `s2fm: <file>: <reason>`. Exit codes:
   - `no animation set named '<name>'`,
   - `no bone control named '<bone>'`,
   - a glTF this tool can't read: not .glb, interpolation other than LINEAR, or non-float data.
+- Exit 2, render: a session lookup (`session has no shot`, `shot has no camera`, `camera has no <attribute>`), `no glTF export of <map> under <assets>`, `no GPU: …`, or `this s2fm was built without the render feature` when drawing without the feature.
 - Exit 2, shot: `bad shot description: <why>` or any lookup error above, reported against `shot.json`.
 - Exit 1: the file can't be opened.
 - Exit 64: wrong usage. The usage text goes to stderr.
@@ -129,8 +145,7 @@ Every error goes to stderr as `s2fm: <file>: <reason>`. Exit codes:
 ## Out of scope
 
 - **Making new sessions from nothing.** The heroes and particle systems are added once in SFM, and the session is used as the template.
-- **Animated cameras.** v3 cameras are static.
-- **Starting renders.** sfm.dll has no console command for movie export; it goes through the Export Movie dialog. That is the next phase.
+- **Animated cameras in `shot`.** Its camera is static (render_shots.py keys the camera in the template instead); `render` reads keyed cameras.
 - **Flex (face) animation, bone scale, bones without a control, cubic or step interpolation, and keeping a log's existing keys around the clip.** A bake replaces each log whole.
 - **DMX model files** (`DMX Model ...` formats) beyond what convert handles generically.
 - **Binary versions other than 9.**

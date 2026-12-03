@@ -1,0 +1,4 @@
+bin.name = "s2fm"
+args = ["render", "cam.dmx", "frames", "--assets", "assets", "--check"]
+status.code = 0
+fs.sandbox = true

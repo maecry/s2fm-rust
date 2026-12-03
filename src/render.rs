@@ -1,0 +1,1042 @@
+//! `s2fm render`: draws a session's shot with wgpu, without SFM. Step 1: the map's glTF export
+//! (textured metal-rough PBR, one sun = light_environment, a sky/ground ambient term, fog and
+//! the map's tone curve from `lights.json`) seen through the shot camera.
+
+use crate::dmx::Doc;
+use crate::gltf::{self, Gltf};
+use crate::timeline::{self, Cam, Channels};
+use serde_json::Value as Json;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use wgpu::util::DeviceExt;
+
+/// Vertex: Source-inch position, normal, tangent (xyz, w = bitangent sign), uv, colour.
+const STRIDE: usize = 16;
+const MSAA: u32 = 4;
+/// shortcut: textures are capped at this size (plenty for 1080p); raise it for close-ups.
+const MAX_TEX: u32 = 2048;
+const NEAR: f64 = 4.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Alpha {
+    Opaque,
+    Mask,
+    Blend,
+}
+
+struct Material {
+    /// base colour, normal, ORM, emissive image files.
+    images: [Option<PathBuf>; 4],
+    /// base colour factor, emissive factor (w unused), (metallic, roughness, alpha cutoff, unlit).
+    params: [[f32; 4]; 3],
+    alpha: Alpha,
+    two_sided: bool,
+}
+
+fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
+    let pbr = &m["pbrMetallicRoughness"];
+    let f = |v: &Json, i: usize, d: f64| v.get(i).and_then(Json::as_f64).unwrap_or(d) as f32;
+    let num = |v: &Json, d: f64| v.as_f64().unwrap_or(d) as f32;
+    let alpha = match m["alphaMode"].as_str() {
+        Some("BLEND") => Alpha::Blend,
+        Some("MASK") => Alpha::Mask,
+        _ => Alpha::Opaque,
+    };
+    let unlit = m["extensions"].get("KHR_materials_unlit").is_some();
+    Material {
+        images: [
+            g.image(file, &pbr["baseColorTexture"]),
+            g.image(file, &m["normalTexture"]),
+            g.image(file, &pbr["metallicRoughnessTexture"]),
+            g.image(file, &m["emissiveTexture"]),
+        ],
+        params: [
+            std::array::from_fn(|i| f(&pbr["baseColorFactor"], i, 1.0)),
+            [
+                f(&m["emissiveFactor"], 0, 0.0),
+                f(&m["emissiveFactor"], 1, 0.0),
+                f(&m["emissiveFactor"], 2, 0.0),
+                0.0,
+            ],
+            [
+                num(&pbr["metallicFactor"], 1.0),
+                num(&pbr["roughnessFactor"], 1.0),
+                num(&m["alphaCutoff"], 0.5),
+                if unlit { 1.0 } else { 0.0 },
+            ],
+        ],
+        alpha,
+        two_sided: m["doubleSided"].as_bool().unwrap_or(false),
+    }
+}
+
+/// One glTF file's triangles in Source inches, and its draws (material, first index, count, centre).
+#[derive(Default)]
+struct Mesh {
+    verts: Vec<f32>,
+    indices: Vec<u32>,
+    draws: Vec<(usize, u32, u32, [f32; 3])>,
+}
+
+/// Loads every primitive of `path`, adding its materials to `mats`.
+fn load_file(path: &Path, mats: &mut Vec<Material>) -> Result<Mesh, String> {
+    let g = Gltf::load(path)?;
+    let j = &g.json;
+    let first_mat = mats.len();
+    for m in j["materials"].as_array().into_iter().flatten() {
+        mats.push(material(&g, path, m));
+    }
+    let fallback = mats.len();
+    mats.push(material(&g, path, &Json::Null));
+    let mut mesh = Mesh::default();
+    for (mi, m) in gltf::mesh_nodes(j) {
+        for p in j["meshes"][mi]["primitives"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if p["mode"].as_u64().unwrap_or(4) != 4 {
+                continue;
+            }
+            let attr = |name: &str| {
+                p["attributes"][name]
+                    .as_u64()
+                    .and_then(|a| g.read(a as usize))
+            };
+            let Some((pos, 3)) = attr("POSITION") else {
+                continue;
+            };
+            let (nrm, tan, uv, col) = (
+                attr("NORMAL"),
+                attr("TANGENT"),
+                attr("TEXCOORD_0"),
+                attr("COLOR_0"),
+            );
+            let tp = |x: f64, y: f64, z: f64, w: f64| {
+                [
+                    m[0] * x + m[4] * y + m[8] * z + m[12] * w,
+                    m[1] * x + m[5] * y + m[9] * z + m[13] * w,
+                    m[2] * x + m[6] * y + m[10] * z + m[14] * w,
+                ]
+            };
+            let first = (mesh.verts.len() / STRIDE) as u32;
+            let count = pos.len() / 3;
+            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+            for v in 0..count {
+                let w = tp(pos[v * 3], pos[v * 3 + 1], pos[v * 3 + 2], 1.0);
+                // glTF meters (y, z, x) -> Source inches (x, y, z): a rotation, so winding and
+                // tangent handedness are kept.
+                let p = [w[2] / 0.0254, w[0] / 0.0254, w[1] / 0.0254].map(|c| c as f32);
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+                let n = match &nrm {
+                    Some((n, 3)) => tp(n[v * 3], n[v * 3 + 1], n[v * 3 + 2], 0.0),
+                    _ => [0.0, 1.0, 0.0],
+                };
+                let (t, tw) = match &tan {
+                    Some((t, 4)) => (tp(t[v * 4], t[v * 4 + 1], t[v * 4 + 2], 0.0), t[v * 4 + 3]),
+                    _ => ([1.0, 0.0, 0.0], 1.0),
+                };
+                let (u, vv) = match &uv {
+                    Some((u, 2)) => (u[v * 2], u[v * 2 + 1]),
+                    _ => (0.0, 0.0),
+                };
+                let c = match &col {
+                    Some((c, k @ (3 | 4))) => [
+                        c[v * k],
+                        c[v * k + 1],
+                        c[v * k + 2],
+                        if *k == 4 { c[v * k + 3] } else { 1.0 },
+                    ],
+                    _ => [1.0; 4],
+                };
+                mesh.verts.extend(p);
+                mesh.verts
+                    .extend([n[2], n[0], n[1], t[2], t[0], t[1], tw].map(|x| x as f32));
+                mesh.verts.extend([u as f32, vv as f32]);
+                mesh.verts.extend(c.map(|x| x as f32));
+            }
+            let start = mesh.indices.len() as u32;
+            match p["indices"].as_u64().and_then(|a| g.read(a as usize)) {
+                Some((idx, 1)) => mesh.indices.extend(idx.iter().map(|&i| first + i as u32)),
+                _ => mesh.indices.extend(first..first + count as u32),
+            }
+            let mat = p["material"]
+                .as_u64()
+                .map_or(fallback, |i| first_mat + i as usize);
+            let centre = std::array::from_fn(|k| (lo[k] + hi[k]) / 2.0);
+            mesh.draws
+                .push((mat, start, mesh.indices.len() as u32 - start, centre));
+        }
+    }
+    Ok(mesh)
+}
+
+/// RGBA8 mip chain of an image, its largest side at most MAX_TEX.
+type Mips = Vec<(u32, u32, Vec<u8>)>;
+
+fn decode(path: &Path) -> Option<Mips> {
+    let mut img = image::open(path).ok()?.to_rgba8();
+    while img.width() > MAX_TEX || img.height() > MAX_TEX {
+        img = half(&img);
+    }
+    let mut mips = vec![img];
+    while let Some(last) = mips.last().filter(|m| m.width() > 1 || m.height() > 1) {
+        let next = half(last);
+        mips.push(next);
+    }
+    Some(
+        mips.into_iter()
+            .map(|m| (m.width(), m.height(), m.into_raw()))
+            .collect(),
+    )
+}
+
+/// 2x2 box filter (each side halved, at least 1).
+fn half(img: &image::RgbaImage) -> image::RgbaImage {
+    let (w, h) = ((img.width() / 2).max(1), (img.height() / 2).max(1));
+    image::RgbaImage::from_fn(w, h, |x, y| {
+        let mut s = [0u32; 4];
+        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let p = img.get_pixel(
+                (x * 2 + dx).min(img.width() - 1),
+                (y * 2 + dy).min(img.height() - 1),
+            );
+            for k in 0..4 {
+                s[k] += p[k] as u32;
+            }
+        }
+        image::Rgba(s.map(|v| ((v + 2) / 4) as u8))
+    })
+}
+
+/// Decodes every path on all cores.
+fn decode_all(paths: &[PathBuf]) -> HashMap<PathBuf, Option<Mips>> {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        let jobs: Vec<_> = (0..threads)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(p) = paths.get(i) else { break out };
+                        out.push((p.clone(), decode(p)));
+                    }
+                })
+            })
+            .collect();
+        jobs.into_iter()
+            .flat_map(|j| j.join().unwrap_or_default())
+            .collect()
+    })
+}
+
+/// The map's light_environment, fog and tone curve (tools/deadlock/map_lights.py), in Source axes.
+struct Look {
+    sun_dir: [f32; 3],
+    sun: [f32; 3],
+    sky: [f32; 3],
+    fog: [f32; 3],
+    fog_range: [f32; 2],
+    /// Hable: shoulder, linear strength, linear angle, toe strength, toe num, toe denom, white, exposure.
+    curve: [f32; 8],
+}
+
+fn look(path: &Path) -> Look {
+    let j: Json = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(Json::Null);
+    let v3 = |v: &Json, d: [f32; 3]| -> [f32; 3] {
+        std::array::from_fn(|i| v.get(i).and_then(Json::as_f64).map_or(d[i], |x| x as f32))
+    };
+    let n = |v: &Json, d: f32| v.as_f64().map_or(d, |x| x as f32);
+    let strength = n(&j["sky"]["strength"], 0.44);
+    let t = &j["tonemap"];
+    Look {
+        sun_dir: v3(&j["moon"]["dir"], [-0.47, -0.14, -0.87]),
+        sun: v3(&j["moon"]["color"], [0.34, 0.56, 0.78]),
+        sky: v3(&j["sky"]["color"], [0.0, 0.1, 0.29]).map(|c| c * strength),
+        fog: v3(&j["fog"]["color"], [0.0, 0.003, 0.009]),
+        fog_range: [
+            n(&j["fog"]["start_m"], 25.4) / 0.0254,
+            n(&j["fog"]["end_m"], 685.8) / 0.0254,
+        ],
+        curve: [
+            n(&t["ShoulderStrength"], 0.22),
+            n(&t["LinearStrength"], 0.3),
+            n(&t["LinearAngle"], 0.1),
+            n(&t["ToeStrength"], 0.2),
+            n(&t["ToeNum"], 0.01),
+            n(&t["ToeDenom"], 0.3),
+            n(&t["WhitePoint"], 11.2),
+            n(&t["ExposureBias"], 0.0),
+        ],
+    }
+}
+
+/// Clip-space rows for a Source camera: x right, y up, reversed-Z with an infinite far plane
+/// (depth = NEAR / distance), SFM's horizontal field of view.
+pub fn clip_rows(c: &Cam, aspect: f64) -> [[f32; 4]; 4] {
+    let rot = |v: [f64; 3]| crate::bake::rotate(c.orientation, v);
+    let (fwd, left, up) = (
+        rot([1.0, 0.0, 0.0]),
+        rot([0.0, 1.0, 0.0]),
+        rot([0.0, 0.0, 1.0]),
+    );
+    let right = left.map(|x| -x);
+    let th = (c.hfov.to_radians() / 2.0).tan();
+    let tv = th / aspect;
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let row = |a: [f64; 3], s: f64| {
+        [a[0] / s, a[1] / s, a[2] / s, -dot(a, c.position) / s].map(|x| x as f32)
+    };
+    [
+        row(right, th),
+        row(up, tv),
+        [0.0, 0.0, 0.0, NEAR as f32],
+        row(fwd, 1.0),
+    ]
+}
+
+const SHADER: &str = r#"
+struct G {
+    clip: mat4x4<f32>,      // rows
+    eye: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sun: vec4<f32>,
+    sky: vec4<f32>,
+    fog: vec4<f32>,         // rgb, unused
+    fog_range: vec4<f32>,   // start, end (inches)
+    curve0: vec4<f32>,
+    curve1: vec4<f32>,
+};
+struct M { base: vec4<f32>, emissive: vec4<f32>, p: vec4<f32> };
+@group(0) @binding(0) var<uniform> g: G;
+@group(1) @binding(0) var<uniform> m: M;
+@group(1) @binding(1) var t_base: texture_2d<f32>;
+@group(1) @binding(2) var t_nrm: texture_2d<f32>;
+@group(1) @binding(3) var t_orm: texture_2d<f32>;
+@group(1) @binding(4) var t_emit: texture_2d<f32>;
+@group(1) @binding(5) var s: sampler;
+
+struct VO {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) w: vec3<f32>,
+    @location(1) n: vec3<f32>,
+    @location(2) t: vec4<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) c: vec4<f32>,
+};
+@vertex fn vs(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) t: vec4<f32>,
+              @location(3) uv: vec2<f32>, @location(4) c: vec4<f32>) -> VO {
+    var o: VO;
+    o.pos = vec4<f32>(p, 1.0) * g.clip;
+    o.w = p; o.n = n; o.t = t; o.uv = uv; o.c = c;
+    return o;
+}
+
+const PI = 3.14159265;
+fn ggx(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32, f0: vec3<f32>) -> vec3<f32> {
+    let h = normalize(v + l);
+    let a = max(rough * rough, 0.002);
+    let nh = max(dot(n, h), 0.0);
+    let d = a * a / (PI * pow(nh * nh * (a * a - 1.0) + 1.0, 2.0));
+    let k = a / 2.0;
+    let nv = max(dot(n, v), 1e-3);
+    let nl = max(dot(n, l), 1e-3);
+    let vis = 1.0 / ((nv * (1.0 - k) + k) * (nl * (1.0 - k) + k) * 4.0);
+    let f = f0 + (1.0 - f0) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
+    return d * vis * f;
+}
+
+@fragment fn fs(i: VO, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let base = textureSample(t_base, s, i.uv) * m.base * i.c;
+    if (m.p.z >= 0.0 && base.a < m.p.z) { discard; }
+    let emit = textureSample(t_emit, s, i.uv).rgb * m.emissive.rgb;
+    if (m.p.w > 0.5) { return vec4<f32>(base.rgb + emit, base.a); }
+    let orm = textureSample(t_orm, s, i.uv);
+    let ao = orm.r;
+    let rough = clamp(orm.g * m.p.y, 0.04, 1.0);
+    let metal = clamp(orm.b * m.p.x, 0.0, 1.0);
+    var nn = normalize(i.n);
+    if (!front) { nn = -nn; }
+    let tt = normalize(i.t.xyz - nn * dot(nn, i.t.xyz));
+    let bb = cross(nn, tt) * i.t.w;
+    let tn = textureSample(t_nrm, s, i.uv).xyz * 2.0 - 1.0;
+    let n = normalize(tt * tn.x + bb * tn.y + nn * tn.z);
+    let v = normalize(g.eye.xyz - i.w);
+    let l = -normalize(g.sun_dir.xyz);
+    let diffuse = base.rgb * (1.0 - metal);
+    let f0 = mix(vec3<f32>(0.04), base.rgb, metal);
+    let nl = max(dot(n, l), 0.0);
+    var col = (diffuse / PI + ggx(n, v, l, rough, f0)) * g.sun.rgb * nl;
+    // Sky from above, a darker bounce from below.
+    let amb = mix(g.sky.rgb * 0.25, g.sky.rgb, n.z * 0.5 + 0.5);
+    col += (diffuse + f0 * (1.0 - rough) * 0.5) * amb * ao;
+    col += emit;
+    let d = length(g.eye.xyz - i.w);
+    let fog = clamp((d - g.fog_range.x) / (g.fog_range.y - g.fog_range.x), 0.0, 1.0);
+    col = mix(col, g.fog.rgb, fog);
+    return vec4<f32>(col, base.a);
+}
+
+// Full-screen tone map: Hable's filmic curve with the map's post-process parameters.
+@group(0) @binding(1) var hdr: texture_2d<f32>;
+fn hable(x: vec3<f32>) -> vec3<f32> {
+    let a = g.curve0.x; let b = g.curve0.y; let c = g.curve0.z; let d = g.curve0.w;
+    let e = g.curve1.x; let f = g.curve1.y;
+    return (x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f) - e / f;
+}
+@vertex fn vs_full(@builtin(vertex_index) k: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((k << 1u) & 2u), f32(k & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs_tone(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let x = textureLoad(hdr, vec2<i32>(p.xy), 0).rgb * exp2(g.curve1.w);
+    let w = vec3<f32>(g.curve1.z);
+    return vec4<f32>(clamp(hable(x) / hable(w), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+"#;
+
+struct Gpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+fn gpu() -> Result<Gpu, String> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .map_err(|e| format!("no GPU: {e}"))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("s2fm render"),
+        required_limits: adapter.limits(),
+        ..Default::default()
+    }))
+    .map_err(|e| format!("no GPU device: {e}"))?;
+    Ok(Gpu { device, queue })
+}
+
+fn bytes<T: Copy>(v: &[T]) -> &[u8] {
+    // SAFETY: only called with f32, u32 and [f32; N] slices: no padding, every byte initialized,
+    // and u8 has no alignment requirement; the slice borrows `v` for its lifetime.
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+/// Uploads one decoded image (or a 1x1 fallback colour) with its mips.
+fn texture(gpu: &Gpu, mips: Option<&Mips>, srgb: bool, fallback: [u8; 4]) -> wgpu::TextureView {
+    let one = vec![(1, 1, fallback.to_vec())];
+    let mips = mips.unwrap_or(&one);
+    let (w, h, _) = mips[0];
+    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: mips.len() as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: if srgb {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        },
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (level, (mw, mh, data)) in mips.iter().enumerate() {
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: level as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(mw * 4),
+                rows_per_image: Some(*mh),
+            },
+            wgpu::Extent3d {
+                width: *mw,
+                height: *mh,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    tex.create_view(&Default::default())
+}
+
+fn target(
+    gpu: &Gpu,
+    w: u32,
+    h: u32,
+    samples: u32,
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: samples,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    })
+}
+
+const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const LDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// Renders every frame of the session's shot to `<out>/test%04d.jpeg`. Returns the summary line.
+pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
+    let clock = Instant::now();
+    let tm = timeline::timing(doc)?;
+    let ch = Channels::new(doc);
+    let (w, h) = (tm.width.max(16), tm.height.max(16));
+    let files = gltf::files_for(assets, &tm.map);
+    if files.is_empty() {
+        return Err(format!(
+            "no glTF export of {} under {}",
+            tm.map,
+            assets.display()
+        ));
+    }
+    let name = tm
+        .map
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(".vmap");
+    let look = look(&assets.join("deadlock/maps").join(name).join("lights.json"));
+
+    let mut mats = Vec::new();
+    let meshes = files
+        .iter()
+        .map(|f| load_file(f, &mut mats))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut paths: Vec<PathBuf> = mats
+        .iter()
+        .flat_map(|m| m.images.iter().flatten().cloned())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    let images = decode_all(&paths);
+    let loaded = clock.elapsed();
+
+    let gpu = gpu()?;
+    let d = &gpu.device;
+    let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("s2fm"),
+        source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+    });
+    let uniform = |binding, vis| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: vis,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let tex_entry = |binding, filterable| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
+    let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
+    let glayout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[uniform(0, vf)],
+    });
+    let tone_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[uniform(0, vf), tex_entry(1, false)],
+    });
+    let mlayout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            uniform(0, wgpu::ShaderStages::FRAGMENT),
+            tex_entry(1, true),
+            tex_entry(2, true),
+            tex_entry(3, true),
+            tex_entry(4, true),
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let gbuf = d.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16 * 4 * 12,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let gbind = d.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &glayout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: gbuf.as_entire_binding(),
+        }],
+    });
+    let sampler = d.create_sampler(&wgpu::SamplerDescriptor {
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        anisotropy_clamp: 8,
+        ..Default::default()
+    });
+    // Each image once per colour space; a material's missing texture gets a neutral 1x1.
+    let mut views: HashMap<(Option<PathBuf>, usize), wgpu::TextureView> = HashMap::new();
+    let fallbacks = [
+        [255, 255, 255, 255],
+        [128, 128, 255, 255],
+        [255, 255, 255, 255],
+        [255, 255, 255, 255],
+    ];
+    let mut binds = Vec::new();
+    for m in &mats {
+        for (k, p) in m.images.iter().enumerate() {
+            let mips = p
+                .as_ref()
+                .and_then(|p| images.get(p))
+                .and_then(Option::as_ref);
+            let key = (mips.and(p.clone()), k);
+            views
+                .entry(key)
+                .or_insert_with(|| texture(&gpu, mips, k == 0 || k == 3, fallbacks[k]));
+        }
+        let mut params = m.params;
+        params[2][2] = if m.alpha == Alpha::Mask {
+            params[2][2]
+        } else {
+            -1.0
+        };
+        let buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytes(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let view = |k: usize| {
+            let mips = m.images[k]
+                .as_ref()
+                .and_then(|p| images.get(p))
+                .and_then(Option::as_ref);
+            &views[&(mips.and(m.images[k].clone()), k)]
+        };
+        binds.push(d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &mlayout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(view(0)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(view(1)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(view(2)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(view(3)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        }));
+    }
+    drop(images);
+
+    let layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&glayout), Some(&mlayout)],
+        immediate_size: 0,
+    });
+    let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x2, 4 => Float32x4];
+    // Pipelines by (alpha, two-sided).
+    let pipeline = |alpha: Alpha, two_sided: bool| {
+        d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: (STRIDE * 4) as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &attrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                cull_mode: (!two_sided).then_some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(alpha != Alpha::Blend),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                // Decals and overlays sit on the surface they cover: pull them forward a little.
+                bias: if alpha == Alpha::Blend {
+                    wgpu::DepthBiasState {
+                        constant: 4,
+                        slope_scale: 1.0,
+                        clamp: 0.0,
+                    }
+                } else {
+                    Default::default()
+                },
+            }),
+            multisample: wgpu::MultisampleState {
+                count: MSAA,
+                ..Default::default()
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR,
+                    blend: (alpha == Alpha::Blend).then_some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let mut pipes = HashMap::new();
+    for m in &mats {
+        pipes
+            .entry((m.alpha as u8, m.two_sided))
+            .or_insert_with(|| pipeline(m.alpha, m.two_sided));
+    }
+    let tone = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: None,
+        layout: Some(&d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&tone_layout)],
+            immediate_size: 0,
+        })),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs_full"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs_tone"),
+            compilation_options: Default::default(),
+            targets: &[Some(LDR.into())],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let gpu_meshes: Vec<(wgpu::Buffer, wgpu::Buffer)> = meshes
+        .iter()
+        .map(|m| {
+            let v = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytes(&m.verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let i = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytes(&m.indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            (v, i)
+        })
+        .collect();
+    let tris: usize = meshes.iter().map(|m| m.indices.len() / 3).sum();
+
+    let rt = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    let color = target(&gpu, w, h, MSAA, HDR, rt).create_view(&Default::default());
+    let depth = target(&gpu, w, h, MSAA, DEPTH, rt).create_view(&Default::default());
+    let resolved = target(
+        &gpu,
+        w,
+        h,
+        1,
+        HDR,
+        rt | wgpu::TextureUsages::TEXTURE_BINDING,
+    )
+    .create_view(&Default::default());
+    let ldr = target(&gpu, w, h, 1, LDR, rt | wgpu::TextureUsages::COPY_SRC);
+    let ldr_view = ldr.create_view(&Default::default());
+    let tone_bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &tone_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: gbuf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&resolved),
+            },
+        ],
+    });
+    let row = (w * 4).div_ceil(256) * 256;
+    let readback = d.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (row * h) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    // JPEG encoding runs on worker threads while the GPU draws the next frame.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(PathBuf, Vec<u8>)>(8);
+    let rx = std::sync::Mutex::new(rx);
+    let draw_start = Instant::now();
+    let result = std::thread::scope(|sc| -> Result<(), String> {
+        let workers: Vec<_> = (0..std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(2, 8))
+            .map(|_| {
+                sc.spawn(|| -> Result<(), String> {
+                    loop {
+                        let job = rx.lock().map_err(|e| e.to_string())?.recv();
+                        let Ok((path, rgba)) = job else { return Ok(()) };
+                        let img = image::RgbaImage::from_raw(w, h, rgba).ok_or("bad frame size")?;
+                        let rgb = image::DynamicImage::ImageRgba8(img).into_rgb8();
+                        let file = std::fs::File::create(&path)
+                            .map_err(|e| format!("{}: {e}", path.display()))?;
+                        image::codecs::jpeg::JpegEncoder::new_with_quality(
+                            std::io::BufWriter::new(file),
+                            92,
+                        )
+                        .encode_image(&rgb)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    }
+                })
+            })
+            .collect();
+        let sent = (|| -> Result<(), String> {
+            for k in 0..tm.count {
+                let t = tm.start + k as f64 / tm.fps;
+                let cam = timeline::camera(doc, &ch, t)?;
+                let mut g: Vec<f32> = clip_rows(&cam, w as f64 / h as f64).concat();
+                g.extend(cam.position.map(|x| x as f32));
+                g.push(1.0);
+                g.extend(look.sun_dir);
+                g.push(0.0);
+                g.extend(look.sun.map(|c| c * SUN));
+                g.push(0.0);
+                g.extend(look.sky.map(|c| c * SKY));
+                g.push(0.0);
+                g.extend(look.fog);
+                g.push(0.0);
+                g.extend([look.fog_range[0], look.fog_range[1], 0.0, 0.0]);
+                g.extend(look.curve);
+                gpu.queue.write_buffer(&gbuf, 0, bytes(&g));
+
+                let mut enc = d.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: None,
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &color,
+                            depth_slice: None,
+                            resolve_target: Some(&resolved),
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: look.sky[0] as f64,
+                                    g: look.sky[1] as f64,
+                                    b: look.sky[2] as f64,
+                                    a: 1.0,
+                                }),
+                                store: wgpu::StoreOp::Discard,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &depth,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(0.0),
+                                store: wgpu::StoreOp::Discard,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        ..Default::default()
+                    });
+                    pass.set_bind_group(0, &gbind, &[]);
+                    // Opaque and cut-out first, then see-through far to near.
+                    let mut order: Vec<(usize, usize, f64)> = Vec::new();
+                    for (mi, mesh) in meshes.iter().enumerate() {
+                        for (di, dr) in mesh.draws.iter().enumerate() {
+                            let a = mats[dr.0].alpha;
+                            let dist = (0..3)
+                                .map(|i| (dr.3[i] as f64 - cam.position[i]).powi(2))
+                                .sum::<f64>();
+                            let key = if a == Alpha::Blend {
+                                1e30 - dist
+                            } else {
+                                a as u8 as f64
+                            };
+                            order.push((mi, di, key));
+                        }
+                    }
+                    order.sort_by(|a, b| a.2.total_cmp(&b.2));
+                    for (mi, di, _) in order {
+                        let (mat, first, count, _) = meshes[mi].draws[di];
+                        let m = &mats[mat];
+                        pass.set_pipeline(&pipes[&(m.alpha as u8, m.two_sided)]);
+                        pass.set_bind_group(1, &binds[mat], &[]);
+                        pass.set_vertex_buffer(0, gpu_meshes[mi].0.slice(..));
+                        pass.set_index_buffer(
+                            gpu_meshes[mi].1.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        pass.draw_indexed(first..first + count, 0, 0..1);
+                    }
+                }
+                {
+                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: None,
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &ldr_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(&tone);
+                    pass.set_bind_group(0, &tone_bind, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                enc.copy_texture_to_buffer(
+                    ldr.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &readback,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(row),
+                            rows_per_image: Some(h),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                gpu.queue.submit([enc.finish()]);
+                let slice = readback.slice(..);
+                slice.map_async(wgpu::MapMode::Read, |_| {});
+                d.poll(wgpu::PollType::wait_indefinitely())
+                    .map_err(|e| e.to_string())?;
+                let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+                {
+                    let data = slice.get_mapped_range().map_err(|e| e.to_string())?;
+                    for y in 0..h as usize {
+                        rgba.extend_from_slice(&data[y * row as usize..][..w as usize * 4]);
+                    }
+                }
+                readback.unmap();
+                tx.send((out.join(format!("test{k:04}.jpeg")), rgba))
+                    .map_err(|_| "a JPEG writer stopped".to_string())?;
+            }
+            Ok(())
+        })();
+        drop(tx);
+        for wk in workers {
+            wk.join()
+                .map_err(|_| "a JPEG writer panicked".to_string())??;
+        }
+        sent
+    });
+    result?;
+    let drawn = draw_start.elapsed();
+    Ok(format!(
+        "{} frames {w}x{h} to {}: {} files, {tris} triangles, {} textures; load {:.1} s, draw {:.1} s ({:.0} ms/frame)",
+        tm.count,
+        out.display(),
+        files.len(),
+        paths.len(),
+        loaded.as_secs_f64(),
+        drawn.as_secs_f64(),
+        drawn.as_secs_f64() * 1000.0 / tm.count.max(1) as f64
+    ))
+}
+
+/// Light scale: lights.json colours are 0..1; these bring them to the tone curve's range.
+/// shortcut: hand-tuned against SFM plates; step 4 replaces them with the baked lightmap.
+const SUN: f32 = 3.0;
+const SKY: f32 = 3.0;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn camera_looks_down_plus_x() {
+        let cam = crate::timeline::Cam {
+            position: [10.0, 0.0, 0.0],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            hfov: 90.0,
+        };
+        let r = super::clip_rows(&cam, 2.0);
+        let clip = |p: [f32; 4]| r.map(|row| row.iter().zip(p).map(|(a, b)| a * b).sum::<f32>());
+        // 100 ahead, 100 to the left (+Y) -> left edge; 50 up -> top edge (aspect 2).
+        let c = clip([110.0, 100.0, 50.0, 1.0]);
+        assert!((c[0] / c[3] + 1.0).abs() < 1e-5 && (c[1] / c[3] - 1.0).abs() < 1e-5);
+        assert!((c[2] / c[3] - super::NEAR as f32 / 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mips_halve_down_to_one_pixel() {
+        let img = image::RgbaImage::from_pixel(5, 2, image::Rgba([10, 20, 30, 255]));
+        let h = super::half(&img);
+        assert_eq!((h.width(), h.height()), (2, 1));
+        assert_eq!(h.get_pixel(1, 0).0, [10, 20, 30, 255]);
+    }
+}
