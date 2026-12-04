@@ -1315,6 +1315,9 @@ struct G {
     // The effects' spot lights (effects::Light), three rows each: [pos, range], [colour,
     // tan phi], [dir, inner]; unused ones black.
     lights: array<vec4<f32>, 12>,
+    // The effects' ground decals (effects::Decal), two rows each: [centre, radius], [colour,
+    // opacity]; texture k = decal k. Unused ones have opacity 0.
+    decals: array<vec4<f32>, 4>,
 };
 struct M {
     base: vec4<f32>, emissive: vec4<f32>, p: vec4<f32>, win: vec4<f32>, glow3: vec4<f32>,
@@ -1561,6 +1564,31 @@ fn effect_lights(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, me
         let vis = 0.5 / max(1e-5, nl * (nv * (1.0 - al) + al) + nv * (nl * (1.0 - al) + al));
         let f = f0 + (1.0 - f0) * pow(1.0 - saturate(dot(l, h)), 5.0);
         out += e * nl * (albedo * (1.0 - metal) + f * dd * vis * (1.0 + f0 * 2.0 * rho * rho * rho * rho * nv));
+    }
+    return out;
+}
+// projected_decals.vfx (decompiled): in the box's [0, 1]^3 (x and y mirrored, 300 tall), the
+// opacity is alpha * (0.1 + 0.9 n.z) (slope fade 0.9) * an edge fade over the outer 0.05 of
+// the box * the texture's; the albedo blends toward the colour and the roughness toward 0.502
+// by it (SrcAlpha / InvSrcAlpha), metalness and normal untouched.
+@group(0) @binding(25) var decal0_t: texture_2d<f32>;
+@group(0) @binding(26) var decal1_t: texture_2d<f32>;
+fn ground_decals(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, rough: f32) -> vec4<f32> {
+    var out = vec4<f32>(albedo, rough);
+    for (var k = 0u; k < 2u; k++) {
+        let a = g.decals[k * 2u];
+        let b = g.decals[k * 2u + 1u];
+        if (b.w <= 0.0) { continue; }
+        let d = p - a.xyz;
+        let l = vec3<f32>(0.5 - d.x / (2.0 * a.w), 0.5 - d.y / (2.0 * a.w), 0.5 + d.z / 300.0);
+        if (any(l < vec3<f32>(0.0)) || any(l > vec3<f32>(1.0))) { continue; }
+        let e = min(l, 1.0 - l);
+        let uv = vec2<f32>(l.x, 1.0 - l.y);
+        var tex = textureSampleLevel(decal0_t, sky_s, uv, 0.0).r;
+        if (k == 1u) { tex = textureSampleLevel(decal1_t, sky_s, uv, 0.0).r; }
+        let o = b.w * (0.1 + 0.9 * saturate(n.z))
+            * smoothstep(0.0, 1.0, saturate(min(e.x, min(e.y, e.z)) / 0.05)) * tex;
+        out = mix(out, vec4<f32>(b.rgb, 0.502), o);
     }
     return out;
 }
@@ -1956,7 +1984,7 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     let ao = orm.r;
     // environment_blend's layer contrast/brightness: saturate((x - 0.5 + b) * c + 0.5).
     let rough1 = saturate(select((orm.g * m.p.y - 0.5 + m.layer.y) * m.layer.x + 0.5, i.uv1.x, simple));
-    let rough = clamp(mix(mix(rough1, rough2, w2), rough3, w3), 0.04, 1.0);
+    var rough = clamp(mix(mix(rough1, rough2, w2), rough3, w3), 0.04, 1.0);
     // Metalness blends across environment_blend's layers like the colour (the G-buffer's
     // mix(metal1, metal2, w)); upper layers' in row 3's w.
     let metal1 = saturate(select((orm.b * m.p.x - 0.5 + m.layer.w) * m.layer.z + 0.5, i.uv1.y, simple));
@@ -1967,6 +1995,12 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     let bb = cross(nn, tt) * i.t.w;
     let tn = textureSample(t_nrm, s, uvl).xyz * 2.0 - 1.0;
     let n = normalize(tt * tn.x + bb * tn.y + nn * tn.z);
+    // The effects' ground decals write the G-buffer of world surfaces before lighting.
+    if (i.actor < 0.0 && !win) {
+        let dc = ground_decals(i.w, n, base.rgb, rough);
+        base = vec4<f32>(dc.rgb, base.a);
+        rough = dc.w;
+    }
     let v = normalize(g.eye.xyz - i.w);
     let l = -normalize(g.sun_dir.xyz);
     // Windows (environment_parallax_layered.vfx): layers 2 and 3 take the vertex colour (with the
@@ -2733,6 +2767,8 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             storage(21, wgpu::ShaderStages::FRAGMENT),
             storage(22, wgpu::ShaderStages::FRAGMENT),
             tex_entry(24, true),
+            tex_entry(25, true),
+            tex_entry(26, true),
             wgpu::BindGroupLayoutEntry {
                 binding: 23,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3022,6 +3058,32 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         bytes(&lut),
     );
     let brdf_view = brdf_tex.create_view(&Default::default());
+    // The effects' ground decal textures (grey; a 1x1 black stand-in when missing).
+    let decal_views = crate::effects::DECAL_TEXTURES.map(|f| {
+        let img = image::open(assets.join("deadlock/particle-textures").join(f))
+            .map(|i| i.to_luma8())
+            .unwrap_or_else(|_| image::GrayImage::new(1, 1));
+        d.create_texture_with_data(
+            &gpu.queue,
+            &wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: img.width(),
+                    height: img.height(),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            img.as_raw(),
+        )
+        .create_view(&Default::default())
+    });
     let env_view = env_tex.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::CubeArray),
         ..Default::default()
@@ -3150,6 +3212,14 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             wgpu::BindGroupEntry {
                 binding: 24,
                 resource: wgpu::BindingResource::TextureView(&brdf_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 25,
+                resource: wgpu::BindingResource::TextureView(&decal_views[0]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 26,
+                resource: wgpu::BindingResource::TextureView(&decal_views[1]),
             },
         ],
     });
@@ -4077,6 +4147,17 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                         let [r, gg, b] = l.colour;
                         let [dx, dy, dz] = l.dir;
                         [x, y, z, l.range, r, gg, b, l.tan_phi, dx, dy, dz, l.inner]
+                    }));
+                }
+                let mut decals = Vec::new();
+                for sys in &systems {
+                    sys.decals(doc, &ch, t, &mut decals);
+                }
+                for k in 0..2 {
+                    g.extend(decals.iter().find(|d| d.tex == k).map_or([0.0; 8], |d| {
+                        let [x, y, z] = d.centre;
+                        let [r, gg, b] = d.colour;
+                        [x, y, z, d.radius, r, gg, b, d.opacity]
                     }));
                 }
                 gpu.queue.write_buffer(&gbuf, 0, bytes(&g));

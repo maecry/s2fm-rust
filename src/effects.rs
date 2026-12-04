@@ -155,6 +155,27 @@ pub struct Light {
     pub inner: f32,
 }
 
+const BANNER_AURA: &str = "ratking_standard_bearer_aura.vpcf";
+
+/// The ground decal textures `Decal::tex` picks: their translucency (projected_decals' g_tColor
+/// alpha), under the particle-textures export.
+pub const DECAL_TEXTURES: [&str; 2] = [
+    "materials/particle/abilities/ratking/ratking_standard_bearer_aura_caster_ground_projected_psd_e2fd9b28_Translucency.png",
+    "materials/particle/abilities/ratking/ratking_standard_bearer_aura_caster_ground_projected_bright_psd_c30134f0_Translucency.png",
+];
+
+/// A projected_decals particle on the world: a box 2 radius wide and 300 tall at `centre`,
+/// taking the surfaces' albedo toward `colour` (linear) and roughness toward 0.502 by
+/// `opacity` times its texture (`DECAL_TEXTURES[tex]`).
+#[derive(Clone, Copy, Debug)]
+pub struct Decal {
+    pub centre: [f32; 3],
+    pub radius: f32,
+    pub colour: [f32; 3],
+    pub opacity: f32,
+    pub tex: u32,
+}
+
 /// One sprite: centre (inches), size (inches), colour (linear HDR, a = shape: 0 soft disc,
 /// 1 streak along `axis`, 2 ring on the ground, 3 dark ground mark, 4 glowing square card),
 /// axis (xyz; w: a streak's half length, a mark's opacity).
@@ -191,7 +212,7 @@ impl System {
     pub fn lights(&self, doc: &Doc, ch: &Channels, t: f64, out: &mut Vec<Light>) {
         // shortcut: only the banner's aura light; exploded_aura and other heroes' auras carry
         // their own light children, read them when a shot shows one.
-        if !self.file.ends_with("ratking_standard_bearer_aura.vpcf") {
+        if !self.file.ends_with(BANNER_AURA) {
             return;
         }
         let keys = ch.switches(doc, self.el, "emitting");
@@ -215,6 +236,63 @@ impl System {
                 tan_phi: phi,
                 dir: [0.0, 0.0, -1.0],
                 inner: theta / phi,
+            });
+        }
+    }
+
+    /// The ground decals this system projects at `t` (see `Decal`): the banner aura's two
+    /// C_OP_RenderProjected particles at control point 0, radius control point 2's x
+    /// (projected_decals.vfx, world only): its own, ratking_standard_bearer_caster_ground_
+    /// projected_dark (colour black, alpha2 a 2 s loop 0.9 -> 1 -> 0.9), then its child
+    /// ..._aura_ground_light_projected (radius * 1.04, colour [227 214 198] times a gradient
+    /// from [188 174 146] at 0.23 to white at 1 over a 3 s loop 0 -> 1 -> 0 peaking at 1.448 s,
+    /// alpha2 0.5 -> 1 -> 0.5); both fade in over 0.2 s.
+    /// shortcut: the loops' curves taken as straight lines between their keys, the gradient
+    /// blended in sRGB bytes.
+    pub fn decals(&self, doc: &Doc, ch: &Channels, t: f64, out: &mut Vec<Decal>) {
+        if !self.file.ends_with(BANNER_AURA) {
+            return;
+        }
+        let keys = ch.switches(doc, self.el, "emitting");
+        for (start, stop) in spans(&keys) {
+            if t <= start || stop.is_some_and(|s| t > s) {
+                continue;
+            }
+            let (Some(p0), Some(r)) = (self.point(doc, ch, 0, t), self.point(doc, ch, 2, t)) else {
+                continue;
+            };
+            let age = (t - start) as f32;
+            let fade = (age / 0.2).min(1.0);
+            // A loop of `period` seconds rising 0 -> 1 until `peak`, then back to 0.
+            let tri = |period: f32, peak: f32| {
+                let x = age % period;
+                if x < peak {
+                    x / peak
+                } else {
+                    (period - x) / (period - peak)
+                }
+            };
+            let pulse = tri(2.0, 1.0036);
+            let k = ((tri(3.0, 1.448) - 0.23) / 0.77).clamp(0.0, 1.0);
+            let colour =
+                [[227.0, 188.0], [214.0, 174.0], [198.0, 146.0]].map(|[c, g0]: [f32; 2]| {
+                    crate::vmat::srgb_to_linear(c * (g0 + (255.0 - g0) * k) / 65025.0)
+                });
+            let centre = p0.map(|x| x as f32);
+            let radius = r[0] as f32;
+            out.push(Decal {
+                centre,
+                radius,
+                colour: [0.0; 3],
+                opacity: fade * (0.9 + 0.1 * pulse),
+                tex: 0,
+            });
+            out.push(Decal {
+                centre,
+                radius: radius * 1.04,
+                colour,
+                opacity: fade * (0.5 + 0.5 * pulse),
+                tex: 1,
             });
         }
     }
@@ -245,12 +323,15 @@ impl System {
                         .map_or(360.0, |r| if r[0] > 0.0 { r[0] } else { 360.0 });
                     // shortcut: the Rat King banner's sewage puddle and light shaft for every
                     // aura; give other heroes' auras their own looks when a shot needs them.
-                    out.push(Sprite {
-                        pos: f(p0),
-                        size: (radius * k as f64) as f32,
-                        colour: [0.15, 0.13, 0.05, 5.0],
-                        axis: [0.0, 0.0, 0.0, 0.65],
-                    });
+                    // The banner's own puddle is a pair of ground decals (`decals`).
+                    if !self.file.ends_with(BANNER_AURA) {
+                        out.push(Sprite {
+                            pos: f(p0),
+                            size: (radius * k as f64) as f32,
+                            colour: [0.15, 0.13, 0.05, 5.0],
+                            axis: [0.0, 0.0, 0.0, 0.65],
+                        });
+                    }
                     let beam = 900.0;
                     out.push(Sprite {
                         pos: f([p0[0], p0[1], p0[2] + beam]),
