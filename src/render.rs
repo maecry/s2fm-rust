@@ -1538,7 +1538,17 @@ fn ambient_sh() -> vec3<f32> { return g.sky.rgb / 3.0; }  // 3: SKY
 // (1 + 2 f0 rough^4 n.v), D and Vis without 1/pi as the shader has them.
 fn effect_lights(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, metal: f32,
                  f0: vec3<f32>, rough: f32, ssao: f32) -> vec3<f32> {
-    var out = vec3<f32>(0.0);
+    let t = effect_light_sums(p, n, v, f0, rough, ssao, false);
+    return t.d * albedo * (1.0 - metal) + t.s;
+}
+// The effects' lights summed before the albedo: d the diffuse (E n.l; on heroes pbr.vfx's NPR
+// direct diffuse with npr_dummy's wrap 0.8, step sharpness 0.9, PBR blend 0.25 and
+// normalization 1 / (2 wrap): mix(0.625 toon(saturate(2 n.l + 0.1)), n.l, 0.25)), s the
+// specular.
+struct LightSums { d: vec3<f32>, s: vec3<f32> }
+fn effect_light_sums(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, rough: f32,
+                     ssao: f32, npr: bool) -> LightSums {
+    var out = LightSums(vec3<f32>(0.0), vec3<f32>(0.0));
     for (var k = 0u; k < 4u; k++) {
         let a = g.lights[k * 3u];
         let b = g.lights[k * 3u + 1u];
@@ -1563,7 +1573,14 @@ fn effect_lights(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, me
         let dd = a2 / max(1e-8, pow(nh * nh * (a2 - 1.0) + 1.0, 2.0));
         let vis = 0.5 / max(1e-5, nl * (nv * (1.0 - al) + al) + nv * (nl * (1.0 - al) + al));
         let f = f0 + (1.0 - f0) * pow(1.0 - saturate(dot(l, h)), 5.0);
-        out += e * nl * (albedo * (1.0 - metal) + f * dd * vis * (1.0 + f0 * 2.0 * rho * rho * rho * rho * nv));
+        var dt = nl;
+        if (npr) {
+            let x = saturate(2.0 * nl + 0.1);
+            let toon = select(1.0 - 0.5 * pow(2.0 - 2.0 * x, 10.0), 0.5 * pow(2.0 * x, 10.0), x <= 0.5);
+            dt = 0.46875 * toon + 0.25 * nl;
+        }
+        out.d += e * dt;
+        out.s += e * nl * f * dd * vis * (1.0 + f0 * 2.0 * rho * rho * rho * rho * nv);
     }
     return out;
 }
@@ -1740,10 +1757,11 @@ fn at_luminance(c: vec3<f32>, avg: vec3<f32>, lum: f32) -> vec3<f32> {
 // through the transmissive colour.
 // The rim light: on up-facing (n.z > 0.2) edges turned from the camera, the lighting again at
 // strength 2, where `occ` (the depth test: background behind the edge) lets it through.
-// shortcut: no direct lights (the map's light_environment is 0) and no rim mask (the export has
-// no g_tTintMaskRimLightMask: taken as 1).
+// shortcut: no sun (the map's light_environment is 0), and no rim mask (the export has no
+// g_tTintMaskRimLightMask: taken as 1).
 fn npr_light(albedo: vec3<f32>, metal: f32, rough: f32, n: vec3<f32>, v: vec3<f32>, ao: f32,
-             actor: f32, tcol: vec3<f32>, nospec: bool, occ: f32, ssao: f32) -> vec3<f32> {
+             actor: f32, tcol: vec3<f32>, nospec: bool, occ: f32, ssao: f32,
+             p: vec3<f32>) -> vec3<f32> {
     let a = u32(actor) * 6u;
     // The view's auto exposure (PerViewConstantBuffer, without the post-process bias): the map's
     // post_processing_volumes fix it at 2^0.
@@ -1789,8 +1807,12 @@ fn npr_light(albedo: vec3<f32>, metal: f32, rough: f32, n: vec3<f32>, v: vec3<f3
     let spec = bounce * (f0 * ab.x + ab.y) * gate;
     let rim = pow(saturate((dot(n, -v) + 0.7) / (1.7 * 1.7)), 0.7)
         * select(0.0, 1.0, n.z > 0.2) * 2.0 * ao * occ;
-    return bounce * mix(vec3<f32>(1.0), mb, 0.25) * albedo * (1.0 - metal * keep_metal) + spec
-        + bounce * rim;
+    // The effects' lights (pbr.vfx's g_BarnLights loop): direct diffuse through the NPR step,
+    // in absolute units (no exposure control, AO or multi-bounce), plain PBR specular; the
+    // diffuse also feeds the rim.
+    let dl = effect_light_sums(p, n, v, f0, rough, ssao, true);
+    return (bounce * mix(vec3<f32>(1.0), mb, 0.25) + dl.d) * albedo * (1.0 - metal * keep_metal)
+        + spec + dl.s * keep_metal + (bounce + dl.d) * rim;
 }
 
 const PI = 3.14159265;
@@ -2086,7 +2108,7 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
             let own = near / max(textureLoad(scene_depth, here, 0), 1e-9);
             occ = smoothstep(0.0, 1.0, saturate((far - (2.5 + own)) / 0.5)) * m.rim.x;
         }
-        col = npr_light(base.rgb, metal, rough, n, v, ao, i.actor, m.npr.yzw, m.npr.x > 1.5, occ, ssao);
+        col = npr_light(base.rgb, metal, rough, n, v, ao, i.actor, m.npr.yzw, m.npr.x > 1.5, occ, ssao, i.w);
     } else if (i.lm.x >= 0.0 && g.lm.z > 0.0) {
         // Source 2 SH2 lightmap (Source2Viewer lighting.slang, luminance mode): DC irradiance,
         // an L1 band whose direction is the packed texture, and a zonal term along it. The
