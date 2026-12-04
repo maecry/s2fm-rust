@@ -25,6 +25,9 @@ pub enum Kind {
     Scorch,
     /// A glow following control point 0 while it emits.
     Projectile,
+    /// An area held while it emits: a puddle on the ground at control point 0 and a beam of
+    /// light over it.
+    Aura,
 }
 
 /// The look a particle system file gets, None for those not drawn.
@@ -34,7 +37,9 @@ pub fn kind(file: &str) -> Option<Kind> {
     if has("smoke") {
         return None;
     }
-    Some(if has("ground_dark") || has("scorch") {
+    Some(if has("_aura") && !has("aura_buff") {
+        Kind::Aura
+    } else if has("ground_dark") || has("scorch") {
         Kind::Scorch
     } else if has("ground") && has("projected") {
         Kind::Ring
@@ -79,7 +84,7 @@ fn lifetime(k: Kind) -> f64 {
         Kind::Impact => 0.2,
         Kind::Ring => 0.35,
         Kind::Scorch => 6.0,
-        Kind::Projectile => 0.0,
+        Kind::Projectile | Kind::Aura => 0.0,
     }
 }
 
@@ -179,6 +184,32 @@ impl System {
             };
             let f = |v: [f64; 3]| v.map(|x| x as f32);
             match self.kind {
+                Kind::Aura => {
+                    if stop.is_some_and(|s| t > s) {
+                        continue;
+                    }
+                    // Grows in over a third of a second.
+                    let k = (age / 0.33).min(1.0) as f32;
+                    // Out to control point 1's x when the game sets it.
+                    let radius = self
+                        .point(doc, ch, 1, t)
+                        .map_or(360.0, |r| if r[0] > 0.0 { r[0] } else { 360.0 });
+                    // shortcut: the Rat King banner's sewage puddle and light shaft for every
+                    // aura; give other heroes' auras their own looks when a shot needs them.
+                    out.push(Sprite {
+                        pos: f(p0),
+                        size: (radius * k as f64) as f32,
+                        colour: [0.15, 0.13, 0.05, 5.0],
+                        axis: [0.0, 0.0, 0.0, 0.65],
+                    });
+                    let beam = 900.0;
+                    out.push(Sprite {
+                        pos: f([p0[0], p0[1], p0[2] + beam]),
+                        size: 45.0,
+                        colour: [0.3 * k, 0.26 * k, 0.2 * k, 1.0],
+                        axis: [0.0, 0.0, 1.0, beam as f32],
+                    });
+                }
                 Kind::Projectile => {
                     if stop.is_some_and(|s| t > s) {
                         continue;
@@ -373,6 +404,14 @@ mod tests {
         assert_eq!(
             k("particles/weapon_fx/haze/haze_muzzle_flash.vpcf"),
             Some(Kind::Muzzle)
+        );
+        assert_eq!(
+            k("particles/abilities/ratking/ratking_standard_bearer_aura.vpcf"),
+            Some(Kind::Aura)
+        );
+        assert_eq!(
+            k("particles/abilities/ratking/ratking_standard_bearer_aura_buff.vpcf"),
+            None
         );
         assert_eq!(
             k(

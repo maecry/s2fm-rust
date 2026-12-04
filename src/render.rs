@@ -1172,8 +1172,8 @@ fn hable(x: vec3<f32>) -> vec3<f32> {
 @group(0) @binding(6) var bloom_s: sampler;
 // Effects (effects.rs): one quad per sprite. a = shape: 0 a soft disc facing the camera, 1 a
 // streak along axis.xyz (half length axis.w), 2 a ring flat on the ground, 3 a dark mark on the
-// ground (opacity axis.w), 4 a glowing square card facing the camera. Glows add light; the dark
-// mark covers.
+// ground (opacity axis.w), 4 a glowing square card facing the camera, 5 a puddle on the ground
+// (colour rgb, opacity axis.w). Glows add light; the dark mark and the puddle cover.
 struct SO {
     @builtin(position) pos: vec4<f32>,
     @location(0) q: vec2<f32>,
@@ -1188,7 +1188,7 @@ struct SO {
     let q = corners[vi];
     let e = normalize(g.eye.xyz - p);
     var w: vec3<f32>;
-    if (c.a < 0.5 || c.a > 3.5) {
+    if (c.a < 0.5 || (c.a > 3.5 && c.a < 4.5)) {
         var r = cross(e, vec3<f32>(0.0, 0.0, 1.0));
         if (length(r) < 1e-4) { r = vec3<f32>(1.0, 0.0, 0.0); }
         r = normalize(r);
@@ -1209,6 +1209,13 @@ struct SO {
     return o;
 }
 @fragment fn fs_sprite(i: SO) -> @location(0) vec4<f32> {
+    if (i.c.a > 4.5) {
+        // A puddle: a disc with a wavy edge.
+        let a = atan2(i.q.y, i.q.x);
+        let edge = 0.86 + 0.08 * sin(5.0 * a) + 0.05 * sin(11.0 * a + 1.3);
+        let k = i.dark * smoothstep(edge, edge - 0.06, length(i.q));
+        return vec4<f32>(i.c.rgb * k, k);
+    }
     if (i.c.a > 3.5) {
         // A card: a hard bright square inside a soft glow.
         let e = max(abs(i.q.x), abs(i.q.y));
