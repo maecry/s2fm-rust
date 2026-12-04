@@ -776,13 +776,13 @@ fn decode_all(paths: &[(PathBuf, u32)]) -> HashMap<PathBuf, Option<Mips>> {
     })
 }
 
-/// The map's light_environment, fog and tone curve (tools/deadlock/map_lights.py), in Source axes.
+/// The map's light_environment and tone curve (tools/deadlock/map_lights.py), in Source axes. No
+/// fog: SFM's frames show none of the map's env_cubemap_fog (its colour would lift far buildings
+/// toward the sky; SFM's stay as dark as an unfogged render).
 struct Look {
     sun_dir: [f32; 3],
     sun: [f32; 3],
     sky: [f32; 3],
-    fog: [f32; 3],
-    fog_range: [f32; 2],
     /// The sky panorama (equirectangular EXR) under the map folder, if named.
     sky_tex: Option<String>,
     /// Hable: shoulder, linear strength, linear angle, toe strength, toe num, toe denom, white, exposure.
@@ -806,11 +806,6 @@ fn look(path: &Path) -> Look {
         sun_dir: v3(&j["moon"]["dir"], [-0.47, -0.14, -0.87]),
         sun: v3(&j["moon"]["color"], [0.34, 0.56, 0.78]),
         sky: v3(&j["sky"]["color"], [0.0, 0.1, 0.29]).map(|c| c * strength),
-        fog: v3(&j["fog"]["color"], [0.0, 0.003, 0.009]),
-        fog_range: [
-            n(&j["fog"]["start_m"], 25.4) / 0.0254,
-            n(&j["fog"]["end_m"], 685.8) / 0.0254,
-        ],
         sky_tex: j["sky"]["texture"].as_str().map(str::to_owned),
         curve: [
             n(&t["ShoulderStrength"], 0.22),
@@ -895,8 +890,8 @@ struct G {
     sun_dir: vec4<f32>,
     sun: vec4<f32>,
     sky: vec4<f32>,
-    fog: vec4<f32>,         // rgb, unused
-    fog_range: vec4<f32>,   // start, end (inches), camera forward xy
+    fog: vec4<f32>,         // w: the S2FM_DEBUG mode
+    fog_range: vec4<f32>,   // zw: camera forward xy
     curve0: vec4<f32>,
     curve1: vec4<f32>,
     lm: vec4<f32>,          // atlas uv of the lightmap cut's corner, 1 / its size (0: none)
@@ -1379,12 +1374,6 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         if (i.lm.x >= 0.0) { tint = vec3<f32>(0.0, 1.0, 0.0); } else if (i.probe.x >= 0.0) { tint = vec3<f32>(0.0, 0.3, 1.0); }
         return vec4<f32>(base.rgb * tint, base.a);
     }
-    let d = length(g.eye.xyz - i.w);
-    let fog = clamp((d - g.fog_range.x) / (g.fog_range.y - g.fog_range.x), 0.0, 1.0);
-    // env_cubemap_fog: the sky behind, sharper with distance (g.sky.w: the panorama is loaded).
-    var fc = g.fog.rgb;
-    if (g.sky.w > 0.0) { fc = sky_at(i.w - g.eye.xyz, (1.0 - fog) * 6.0); }
-    col = mix(col, fc, fog);
     return vec4<f32>(col, base.a);
 }
 
@@ -2812,15 +2801,10 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 g.push(BAKED);
                 g.extend(look.sky.map(|c| c * SKY));
                 g.push(if has_sky { 1.0 } else { 0.0 });
-                g.extend(look.fog);
+                g.extend([0.0; 3]);
                 g.push(debug);
                 let fwd = crate::bake::rotate(cam.orientation, [1.0, 0.0, 0.0]);
-                g.extend([
-                    look.fog_range[0],
-                    look.fog_range[1],
-                    fwd[0] as f32,
-                    fwd[1] as f32,
-                ]);
+                g.extend([0.0, 0.0, fwd[0] as f32, fwd[1] as f32]);
                 g.extend(look.curve);
                 g.extend(lm_uniform);
                 gpu.queue.write_buffer(&gbuf, 0, bytes(&g));
