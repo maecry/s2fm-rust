@@ -240,9 +240,11 @@ fn layer_albedo(file: &Path, vmat: &Json) -> Option<([[f32; 4]; 3], Option<PathB
         })
         .flatten()
         .and_then(|t| beside(file, t));
+    // The mask flags default on (Default(1) in all three shaders; compiled vmats keep only what
+    // was set).
     let flags = [
-        int("g_bMaskColorTint1", 0) != 0,
-        shader == "pbr.vfx" && int("g_bMaskVertexColorTint1", 0) != 0,
+        int("g_bMaskColorTint1", 1) != 0,
+        shader == "pbr.vfx" && int("g_bMaskVertexColorTint1", 1) != 0,
         mask_image.is_some(),
     ]
     .iter()
