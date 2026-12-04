@@ -1096,6 +1096,96 @@ fn cast_column(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
     });
 }
 
+/// ratking_standard_bearer_cast_dust.vpcf (a child of the banner's cast): 5 smoke puffs at once
+/// and 32 a second for 1 s, in a flat ring 40..100 out from control point 0 and 10 under it,
+/// thrown out at 75..120 plus velocity noise (-200 -200 75)..(200 200 150); Verlet with drag
+/// 0.08 and gravity [0 0 15]; turned about control point 0's z at a rate over the collection's
+/// age (-180 degrees a second easing to 0 by 2 s); living 1..2 s; radius 40..55 (biased, -0.4)
+/// times a curve over its life (0.5 -> 1) times the renderer's radius scale 2; alpha 0.55..1
+/// (biased, -0.51) times one over its life (as the explosion dust's); colour random [178 171
+/// 163]..[190 176 153]. Drawn lit (diffuse 1, self-illum 0), smoke_soft times its gradient
+/// rotated -90 degrees (white to [83 83 83], its sRGB-decoded mean 0.5), add self 0.5 (a gain
+/// of 1.5), alpha blended, faded by size 0.4 -> 0.6 (shape 8).
+/// shortcut: as the explosion dust's (the layers as their means, the UV distortion left out);
+/// the velocity noise as uniform; the inherited velocity (0.1 of control point 0's) and the
+/// position lock (0.1..0.2 s) left out (control point 0 held still).
+fn cast_dust(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
+    const GROW: &[Key] = &[
+        [0.0, 0.5, 2.21, 2.21],
+        [0.109683, 0.7424, 1.0336, 1.0336],
+        [0.445588, 0.96056, 0.289335, 0.289335],
+        [1.0, 1.0, 0.071139, 0.071139],
+    ];
+    const ALPHA: &[Key] = &[
+        [0.0, 0.0, 16.831684, 16.831684],
+        [0.059412, 1.0, 2.516, 2.516],
+        [0.356471, 0.89688, -1.145723, -1.145723],
+        [0.734758, 0.22624, -1.393689, -1.393689],
+        [1.0, 0.0, 0.0, 0.0],
+    ];
+    const RATE: &[Key] = &[
+        [0.0, -180.0, 196.62968, 196.62968],
+        [0.251486, -130.5504, 136.19722, 136.19722],
+        [1.046506, -37.46879, 74.66363, 74.66363],
+        [2.0, 0.0, -5.758008, -5.758008],
+    ];
+    let dt = 1.0 / 30.0;
+    let lin = |c: f32| crate::vmat::srgb_to_linear(c / 255.0);
+    // Shape 8 lights rgb as (light + 0.1) * 0.53 (smoke_soft's mean); this one's gradient 0.5
+    // and gain 1.5.
+    let m = 0.5 * 1.5;
+    for n in 0..37u32 {
+        let born = if n < 5 { 0.0 } else { (n - 5) as f32 / 32.0 };
+        let a = age - born;
+        if a <= 0.0 {
+            continue;
+        }
+        let h = |k: u32| hash(seed ^ n.wrapping_mul(0x632b_e5ab) ^ k.wrapping_mul(0x8547_9d1b));
+        let life = 1.0 + h(1);
+        if a >= life {
+            continue;
+        }
+        let x = a / life;
+        let ang = h(2) * std::f32::consts::TAU;
+        let dir = [ang.cos(), ang.sin()];
+        let d = 40.0 + 60.0 * h(3);
+        let mut p = [d * dir[0], d * dir[1], -10.0];
+        let v = 75.0 + 45.0 * h(4);
+        let vel = [
+            dir[0] * v - 200.0 + 400.0 * h(5),
+            dir[1] * v - 200.0 + 400.0 * h(6),
+            75.0 + 75.0 * h(7),
+        ];
+        let mut mv = vel.map(|c| c * dt);
+        let (mut left, mut t) = (a, born);
+        while left > 0.0 {
+            let step = left.min(dt);
+            let k = 0.92f32.powf(30.0 * step) * step / dt;
+            mv = [0, 1, 2].map(|i| mv[i] * k + if i == 2 { step * step * 15.0 } else { 0.0 });
+            p = [0, 1, 2].map(|i| p[i] + mv[i]);
+            // The turn about control point 0's z moves the puff and its previous position.
+            let r = curve(RATE, t + 0.5 * step).to_radians() * step;
+            let (s, c) = r.sin_cos();
+            p = [p[0] * c - p[1] * s, p[0] * s + p[1] * c, p[2]];
+            mv = [mv[0] * c - mv[1] * s, mv[0] * s + mv[1] * c, mv[2]];
+            left -= step;
+            t += step;
+        }
+        let alpha =
+            ((0.55 + 0.45 * bias(h(8), (1.0 - 0.51) / 2.0)) * curve(ALPHA, x)).clamp(0.0, 1.0);
+        let radius = (40.0 + 15.0 * bias(h(9), (1.0 - 0.4) / 2.0)) * curve(GROW, x) * 2.0;
+        let k = h(10);
+        let tint = [[178.0f32, 190.0], [171.0, 176.0], [163.0, 153.0]]
+            .map(|[lo, hi]| lin(lo + (hi - lo) * k) * alpha * m);
+        out.push(Sprite {
+            pos: [p0[0] + p[0], p0[1] + p[1], p0[2] + p[2]],
+            size: radius,
+            colour: [tint[0], tint[1], tint[2], 8.0 + 0.9 * alpha],
+            axis: [0.4, 0.6, 0.0, 1.0],
+        });
+    }
+}
+
 /// ratking_standard_bearer_cast_spiral.vpcf (a child of the banner's cast) at collection age
 /// `age`: 150 particles a second for 0.2 s, particle i (of 30) born at i / 150 and living
 /// 0.7 s; on a ring wave of 10 an orbit (particle i at i / 10 of a turn), its radius a curve
@@ -1803,6 +1893,7 @@ impl System {
                 Kind::Cast => {
                     cast_column(f(p0), age as f32, out);
                     cast_spiral(f(p0), age as f32, self.el as u32, out);
+                    cast_dust(f(p0), age as f32, self.el as u32, out);
                 }
                 Kind::Swarm => {
                     if stop.is_some_and(|s| t > s) {
