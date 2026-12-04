@@ -1658,8 +1658,8 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     // x, y: the vertex alpha and blend) against its reveal mask.
     let u2 = upper(t_l2, t_reveal2, m.l2, i.uv, i.uv1, vc, ofac);
     let u3 = upper(t_l3, t_reveal3, m.l3, i.uv, i.uv1, vc, ofac);
-    if (m.l2[0].w > 99.5) { c1 = mix(c1, u2.rgb, reveal(i.c.a, u2.w, m.l2[2].y)); }
-    if (m.l3[0].w > 99.5) { c1 = mix(c1, u3.rgb, reveal(i.blend, u3.w, m.l3[2].y)); }
+    if (m.l2[0].w > 0.5) { c1 = mix(c1, u2.rgb, reveal(i.c.a, u2.w, m.l2[2].y)); }
+    if (m.l3[0].w > 0.5) { c1 = mix(c1, u3.rgb, reveal(i.blend, u3.w, m.l3[2].y)); }
     // The vertex alpha is opacity, except where it carries environment_blend's layer weight,
     // and the base alpha where it holds the tint mask.
     let opaque = (tbits & 72u) != 0u;
