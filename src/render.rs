@@ -485,6 +485,50 @@ fn lightmaps(dir: &Path, rect: [f32; 4]) -> Result<(u32, u32, Vec<u16>, Vec<u8>)
     Ok((x1 - x0, y1 - y0, out_dc, out_lum))
 }
 
+/// The sky panorama as RGBA f16 mip levels (width, height, texels), its top level at most
+/// 2048 wide: the env_sky the map's cubemap fog takes its colour from.
+fn sky_mips(path: &Path) -> Result<Vec<(u32, u32, Vec<u16>)>, String> {
+    let mut r = image::ImageReader::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    r.no_limits();
+    let img = r
+        .decode()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .into_rgba32f();
+    let (mut w, mut h) = img.dimensions();
+    let mut px: Vec<[f32; 4]> = img.pixels().map(|p| p.0).collect();
+    let mut levels = Vec::new();
+    loop {
+        if w <= 2048 {
+            levels.push((
+                w,
+                h,
+                px.iter()
+                    .flatten()
+                    .map(|&c| half::f16::from_f32(c).to_bits())
+                    .collect(),
+            ));
+        }
+        if w == 1 && h == 1 {
+            return Ok(levels);
+        }
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let at = |x: u32, y: u32| px[(y.min(h - 1) * w + x.min(w - 1)) as usize];
+        px = (0..nh)
+            .flat_map(|y| (0..nw).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let q = [
+                    at(2 * x, 2 * y),
+                    at(2 * x + 1, 2 * y),
+                    at(2 * x, 2 * y + 1),
+                    at(2 * x + 1, 2 * y + 1),
+                ];
+                std::array::from_fn(|k| q.iter().map(|c| c[k]).sum::<f32>() / 4.0)
+            })
+            .collect();
+        (w, h) = (nw, nh);
+    }
+}
+
 /// Fills the probe irradiance of every vertex without a lightmap uv from the map's light
 /// probe volumes (`default_ents.vents` and `lightmaps/probes/`, exported by Source2Viewer),
 /// sampled once at load: map geometry does not move. Without those files nothing changes.
@@ -657,6 +701,8 @@ struct Look {
     sky: [f32; 3],
     fog: [f32; 3],
     fog_range: [f32; 2],
+    /// The sky panorama (equirectangular EXR) under the map folder, if named.
+    sky_tex: Option<String>,
     /// Hable: shoulder, linear strength, linear angle, toe strength, toe num, toe denom, white, exposure.
     curve: [f32; 8],
     /// The vpost's bloom: strength, threshold.
@@ -683,6 +729,7 @@ fn look(path: &Path) -> Look {
             n(&j["fog"]["start_m"], 25.4) / 0.0254,
             n(&j["fog"]["end_m"], 685.8) / 0.0254,
         ],
+        sky_tex: j["sky"]["texture"].as_str().map(str::to_owned),
         curve: [
             n(&t["ShoulderStrength"], 0.22),
             n(&t["LinearStrength"], 0.3),
@@ -805,6 +852,14 @@ struct VO {
 @group(0) @binding(7) var<storage, read> joints: array<mat4x4<f32>>;
 @group(0) @binding(8) var<storage, read> cubes: array<vec4<f32>>;
 @group(0) @binding(9) var scene_depth: texture_depth_2d;
+@group(0) @binding(10) var sky_t: texture_2d<f32>;
+@group(0) @binding(11) var sky_s: sampler;
+// The sky panorama toward d (Source axes; equirectangular, -x at its middle), blurred by lod.
+fn sky_at(d: vec3<f32>, lod: f32) -> vec3<f32> {
+    let n = normalize(d);
+    let uv = vec2<f32>(-atan2(n.y, n.x) / 6.2831853, acos(clamp(n.z, -1.0, 1.0)) / 3.1415927);
+    return textureSampleLevel(sky_t, sky_s, uv, lod).rgb;
+}
 fn vertex(p: vec3<f32>, n: vec3<f32>, t: vec4<f32>, uv: vec2<f32>, c: vec4<f32>, lm: vec2<f32>,
           probe: vec3<f32>, uv1: vec2<f32>) -> VO {
     var o: VO;
@@ -1078,7 +1133,10 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     }
     let d = length(g.eye.xyz - i.w);
     let fog = clamp((d - g.fog_range.x) / (g.fog_range.y - g.fog_range.x), 0.0, 1.0);
-    col = mix(col, g.fog.rgb, fog);
+    // env_cubemap_fog: the sky behind, sharper with distance (g.sky.w: the panorama is loaded).
+    var fc = g.fog.rgb;
+    if (g.sky.w > 0.0) { fc = sky_at(i.w - g.eye.xyz, (1.0 - fog) * 6.0); }
+    col = mix(col, fc, fog);
     return vec4<f32>(col, base.a);
 }
 
@@ -1092,6 +1150,15 @@ fn hable(x: vec3<f32>) -> vec3<f32> {
 @vertex fn vs_full(@builtin(vertex_index) k: u32) -> @builtin(position) vec4<f32> {
     let p = vec2<f32>(f32((k << 1u) & 2u), f32(k & 2u));
     return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+// The background: the sky panorama along each pixel's view ray (the flat sky colour without it).
+@fragment fn fs_sky(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    if (g.sky.w <= 0.0) { return vec4<f32>(g.sky.rgb, 1.0); }
+    let ndc = p.xy / vec2<f32>(textureDimensions(scene_depth)) * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+    let r0 = g.clip[0].xyz;
+    let r1 = g.clip[1].xyz;
+    let ray = g.clip[3].xyz + ndc.x * r0 / dot(r0, r0) + ndc.y * r1 / dot(r1, r1);
+    return vec4<f32>(sky_at(ray, 0.0), 1.0);
 }
 @group(0) @binding(5) var bloom: texture_2d<f32>;
 @group(0) @binding(6) var bloom_s: sampler;
@@ -1548,6 +1615,13 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 },
                 count: None,
             },
+            tex_entry(10, true),
+            wgpu::BindGroupLayoutEntry {
+                binding: 11,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
         ],
     });
     // The depth pre-pass binds only what the vertex shaders read.
@@ -1644,6 +1718,56 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         min_filter: wgpu::FilterMode::Linear,
         ..Default::default()
     });
+    // The sky panorama with its mips (a black 1x1 without it).
+    let sky_levels = match &look.sky_tex {
+        Some(t) => sky_mips(&assets.join("deadlock/maps").join(name).join(t)).ok(),
+        None => None,
+    };
+    let has_sky = sky_levels.is_some();
+    let sky_levels = sky_levels.unwrap_or_else(|| vec![(1, 1, vec![0; 4])]);
+    let sky_tex = d.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: sky_levels[0].0,
+            height: sky_levels[0].1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: sky_levels.len() as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (level, (lw, lh, texels)) in sky_levels.iter().enumerate() {
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &sky_tex,
+                mip_level: level as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytes(texels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(lw * 8),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: *lw,
+                height: *lh,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    let sky_view = sky_tex.create_view(&Default::default());
+    let sky_sampler = d.create_sampler(&wgpu::SamplerDescriptor {
+        address_mode_u: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        ..Default::default()
+    });
     let lm_uniform = match &baked {
         Some(_) => {
             let ([x0, y0], _) = cut(rect, ATLAS as u32, ATLAS as u32);
@@ -1727,6 +1851,14 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: wgpu::BindingResource::Sampler(&lm_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: wgpu::BindingResource::TextureView(&sky_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 11,
+                resource: wgpu::BindingResource::Sampler(&sky_sampler),
             },
         ],
     });
@@ -2019,6 +2151,40 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         multiview_mask: None,
         cache: None,
     });
+    let sky_pipe = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: None,
+        layout: Some(&d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&glayout)],
+            immediate_size: 0,
+        })),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs_full"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: Default::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: MSAA,
+            ..Default::default()
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs_sky"),
+            compilation_options: Default::default(),
+            targets: &[Some(HDR.into())],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
     let tone = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: None,
         layout: Some(&d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2253,7 +2419,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 g.extend(look.sun.map(|c| c * SUN));
                 g.push(BAKED);
                 g.extend(look.sky.map(|c| c * SKY));
-                g.push(0.0);
+                g.push(if has_sky { 1.0 } else { 0.0 });
                 g.extend(look.fog);
                 g.push(debug);
                 let fwd = crate::bake::rotate(cam.orientation, [1.0, 0.0, 0.0]);
@@ -2358,6 +2524,8 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                         ..Default::default()
                     });
                     pass.set_bind_group(0, &gbind, &[]);
+                    pass.set_pipeline(&sky_pipe);
+                    pass.draw(0..3, 0..1);
                     // Opaque and cut-out first, then see-through far to near.
                     let mut order: Vec<(usize, usize, f64)> = Vec::new();
                     for (mi, mesh) in meshes.iter().enumerate() {
