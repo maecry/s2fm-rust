@@ -2381,9 +2381,14 @@ struct SO {
 // The banner auras' colour lookup gradients (the beam's, or with `rays` the exploded aura
 // rays'), their stops' grey bytes / 255 interpolated linearly, 0 before the first and 1
 // after the last.
-fn rope_lookup(x: f32, rays: bool) -> f32 {
+fn rope_lookup(x: f32, layers: f32) -> f32 {
     var p = array<f32, 6>(0.043928, 0.056848, 0.322997, 0.343669, 0.633075, 0.658915);
-    if (rays) { p = array<f32, 6>(0.043928, 0.186047, 0.322997, 0.527132, 0.731266, 0.878553); }
+    if (layers > 2.5) {
+        // The banner explosion's beam.
+        p = array<f32, 6>(0.0, 0.056848, 0.322997, 0.452196, 0.633075, 0.821705);
+    } else if (layers > 1.5) {
+        p = array<f32, 6>(0.043928, 0.186047, 0.322997, 0.527132, 0.731266, 0.878553);
+    }
     let v = array<f32, 6>(0.0, 72.0, 91.0, 178.0, 196.0, 255.0);
     if (x <= p[0]) { return 0.0; }
     for (var k = 1; k < 6; k++) {
@@ -2471,20 +2476,34 @@ fn rope_lookup(x: f32, rays: bool) -> f32 {
         let zf = (vec4<f32>(i.w, 1.0) * g.clip).w;
         let behind = distance(g.eye.xyz, i.w) * (zs / max(zf, 1e-3) - 1.0);
         let fmax = select(100.0, 50.0, i.dark > 1.5);
-        let feather = saturate((behind - 20.0) / (fmax - 20.0));
+        // The explosion's beam (layers 3) is not feathered.
+        let feather = select(saturate((behind - 20.0) / (fmax - 20.0)), 1.0, i.dark > 2.5);
         let uc = clamp(i.q.y * 0.5 / 0.75 + 0.5, 0.0, 1.0);
         var a = 1.0;
         var p = 1.0;
-        if (i.dark < 1.5) {
+        if (i.dark > 2.5) {
+            // The explosion's beam: noise_ethereal_tile times its gradient across U (black,
+            // white over 0.204..0.809, black; unscaled), both SPRITECARD_TEXTURE_CHANNEL_MIX_
+            // RGBA_RGBALPHA (the PS's channel switch, case 6: rgb kept, alpha the rgb's
+            // Rec. 601 luminance): the lookup's coordinate rgb * alpha is (noise gradient)^2
+            // (noise^2's sRGB-decoded mean 0.058), the alpha noise gradient (mean 0.174).
+            // shortcut: the noise as those means; added, not alpha blended.
+            let u = i.q.y * 0.5 + 0.5;
+            let gr = saturate(u / 0.204134) * saturate((1.0 - u) / 0.191214);
+            p = gr * gr * 0.058;
+            a = gr * 0.174;
+        } else if (i.dark < 1.5) {
             a = smoothstep(0.0, 1.0, 1.0 - abs(2.0 * uc - 1.0));
             p = a;
         } else {
             p = saturate(uc / 0.250646) * saturate((1.0 - uc) / 0.222222) * 0.149;
         }
         let s = select(1.055 * pow(p, 1.0 / 2.4) - 0.055, 12.92 * p, p <= 0.0031308);
-        let gb = rope_lookup(s, i.dark > 1.5);
+        let gb = rope_lookup(s, i.dark);
         let g = select(pow((gb + 0.055) / 1.055, 2.4), gb / 12.92, gb <= 0.04045);
-        return vec4<f32>(i.c.rgb * g * 0.405 * a * feather, 0.0);
+        // The auras' noise_gaussian at 0.7 (* 0.405); the explosion's beam has none.
+        let ng = select(0.405, 1.0, i.dark > 2.5);
+        return vec4<f32>(i.c.rgb * g * ng * a * feather, 0.0);
     }
     if (i.c.a > 4.5) {
         // A puddle: a disc with a wavy edge.

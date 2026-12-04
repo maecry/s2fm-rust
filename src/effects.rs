@@ -227,6 +227,8 @@ fn curve(keys: &[Key], x: f32) -> f32 {
 /// `along_alpha` times `age_alpha`, colour the system's m_ConstantColor times `overbright`.
 struct Rope {
     height: f32,
+    /// C_INIT_CreateSequentialPathV2's m_flNumToAssign less one: particle i sits at i / steps.
+    steps: f32,
     radius: f32,
     max: f32,
     colour: [f32; 3],
@@ -251,6 +253,7 @@ const ALONG_RADIUS: &[Key] = &[
 /// ratking_standard_bearer_aura_beam.vpcf.
 const BEAM: Rope = Rope {
     height: 500.0,
+    steps: 19.0,
     radius: 100.0,
     // PF_TYPE_PARTICLE_NUMBER_NORMALIZED divides by the live count less one (16 emitted),
     // not by m_nMaxParticles 32.
@@ -286,6 +289,7 @@ const BEAM: Rope = Rope {
 /// ratking_standard_bearer_exploded_aura_rays.vpcf.
 const RAYS: Rope = Rope {
     height: 800.0,
+    steps: 19.0,
     radius: 200.0,
     max: 16.0,
     colour: [229.0, 208.0, 160.0],
@@ -317,21 +321,23 @@ const RAYS: Rope = Rope {
 };
 
 impl Rope {
-    /// The rope as strips (shape 6) over `p0` at collection age `age` (s): its particles'
-    /// radius and alpha straight-lined between them, four strips a span.
-    /// Path steps i / 19 (C_INIT_CreateSequentialPathV2 assigning 20) and the curves over
-    /// particle number at i / 15 (16 live), as particles.dll has them.
+    /// The rope as strips (shape 6) over `p0` at age `age` (the x its age curves take), its
+    /// colour times `tint` (linear): its particles' radius and alpha straight-lined between
+    /// them, four strips a span.
+    /// Path steps i / `steps` (C_INIT_CreateSequentialPathV2) and the curves over particle
+    /// number at i / 15 (16 live), as particles.dll has them.
     /// shortcut: no UV-distortion texture or depth feathering.
-    fn strips(&self, p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
+    fn strips(&self, p0: [f32; 3], age: f32, tint: [f32; 3], out: &mut Vec<Sprite>) {
         let (ka, kr) = (curve(self.age_alpha, age), curve(self.age_radius, age));
-        let c = self
+        let mut c = self
             .colour
             .map(|c| crate::vmat::srgb_to_linear(c / 255.0) * self.overbright);
+        c = [0, 1, 2].map(|k| c[k] * tint[k]);
         let pts: Vec<[f32; 3]> = (0..16)
             .map(|i| {
                 let x = i as f32 / (self.max - 1.0);
                 [
-                    self.height * i as f32 / 19.0,
+                    self.height * i as f32 / self.steps,
                     self.radius * curve(self.along_radius, x) * kr,
                     curve(self.along_alpha, x) * ka,
                 ]
@@ -497,6 +503,71 @@ fn swarm_dust(p0: [f32; 3], stacks: f32, age: f32, seed: u32, out: &mut Vec<Spri
             axis: [0.0; 4],
         });
     }
+}
+
+/// ratking_standard_bearer_explode_beam.vpcf (a child of the banner's explosion), its
+/// C_OP_RenderRopes: 16 particles at once on a straight path from control point 0 to 600 above
+/// it (C_OP_SetSingleControlPointPosition sets control point 4 there), living 0.4 s; radius
+/// 120 times a curve over particle number (0.75 -> 0.25) times one over its life (0.2 -> 1),
+/// alpha a curve over particle number times one over its life; colour a gradient over its life
+/// ([255 182 114], [164 109 28] at 0.26, [54 33 16]) times overbright 20 times 1 + add self 10,
+/// unlit (self-illum 1, diffuse 0); faded by size 0.1 -> 0.4. Its layers in render.rs's shape 6
+/// (layers 3).
+fn explode_beam(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
+    const ROPE: Rope = Rope {
+        height: 600.0,
+        steps: 15.0,
+        radius: 120.0,
+        max: 16.0,
+        colour: [255.0, 255.0, 255.0],
+        overbright: 20.0 * 11.0,
+        fade: [0.1, 0.4],
+        layers: 3.0,
+        along_alpha: &[
+            [0.0, 0.0, 11.739744, 11.739744],
+            [0.085181, 1.0, 2.554763, 2.554763],
+            [0.391426, 1.0, -1.383516, -1.383516],
+            [0.632771, 0.2424, -1.89642, -1.89642],
+            [0.918735, 0.0, -0.168338, -0.168338],
+        ],
+        along_radius: &[
+            [0.0, 0.75144, -0.703398, -0.703398],
+            [0.183793, 0.62216, -0.252949, -0.252949],
+            [0.70275, 0.57368, -0.457727, -0.457727],
+            [1.0, 0.24856, -1.093758, -1.093758],
+        ],
+        age_alpha: &[
+            [0.0, 0.0, 10.951707, 10.951707],
+            [0.09131, 1.0, 2.709172, 2.709172],
+            [0.369117, 1.0, -1.168019, -1.168019],
+            [0.843695, 0.1212, -1.585079, -1.585079],
+            [1.0, 0.0, -0.775406, -0.775406],
+        ],
+        age_radius: &[
+            [0.0, 0.2, 2.74314, 2.74314],
+            [0.13196, 0.561984, 1.365889, 1.365889],
+            [0.525301, 0.917504, 0.556788, 0.556788],
+            [0.918643, 1.0, 0.173786, 0.173786],
+            [1.0, 1.0, 0.0, 0.0],
+        ],
+    };
+    let x = age / 0.4;
+    if x >= 1.0 {
+        return;
+    }
+    // C_OP_SetVec's gradient over the particle's life, its stops sRGB bytes.
+    let stops = [
+        (0.0f32, [255.0f32, 182.0, 114.0]),
+        (0.263566, [164.0, 109.0, 28.0]),
+        (1.0, [54.0, 33.0, 16.0]),
+    ];
+    let i = if x < stops[1].0 { 0 } else { 1 };
+    let w = (x - stops[i].0) / (stops[i + 1].0 - stops[i].0);
+    let tint = [0, 1, 2].map(|k| {
+        let b = stops[i].1[k] + (stops[i + 1].1[k] - stops[i].1[k]) * w;
+        crate::vmat::srgb_to_linear(b / 255.0)
+    });
+    ROPE.strips(p0, x, tint, out);
 }
 
 /// ratking_standard_bearer_explode_dust.vpcf (a child of the banner's explosion): 64 smoke
@@ -1066,9 +1137,9 @@ impl System {
                         });
                     }
                     if self.file.ends_with(BANNER_AURA) {
-                        BEAM.strips(f(p0), age as f32, out);
+                        BEAM.strips(f(p0), age as f32, [1.0; 3], out);
                     } else if self.file.ends_with(EXPLODED_AURA) {
-                        RAYS.strips(f(p0), age as f32, out);
+                        RAYS.strips(f(p0), age as f32, [1.0; 3], out);
                     } else {
                         let beam = 900.0;
                         out.push(Sprite {
@@ -1156,6 +1227,7 @@ impl System {
                     if self.file.ends_with("ratking_standard_bearer_explode.vpcf") {
                         let size = self.point(doc, ch, 1, t).map_or(300.0, |c| c[0] as f32);
                         explode_dust(f(p0), size, age as f32, self.el as u32, out);
+                        explode_beam(f(p0), age as f32, out);
                         continue;
                     }
                     let name = self.file.rsplit('/').next().unwrap_or("");
