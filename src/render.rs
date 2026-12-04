@@ -37,8 +37,9 @@ struct Material {
     /// window layer 3 glow (w: layer 2 vertex colour strength),
     /// then for environment_blend/layer, layer 1's albedo: contrast, saturation, brightness
     /// (w = 1: on), colour tint (linear), world overlay (brightness contrast, darkness contrast,
-    /// 1 / tiling, strength), and hero (NPR) lighting: [1 = on, transmissive colour (linear)].
-    params: [[f32; 4]; 9],
+    /// 1 / tiling, strength), hero (NPR) lighting: [1 = on, transmissive colour (linear)], and its
+    /// rim mask [x].
+    params: [[f32; 4]; 10],
     alpha: Alpha,
     two_sided: bool,
 }
@@ -119,10 +120,28 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
             tint,
             ov,
             npr(&m["extras"]["vmat"]),
+            [rim_mask(&m["extras"]["vmat"]), 0.0, 0.0, 0.0],
         ],
         alpha,
         two_sided: m["doubleSided"].as_bool().unwrap_or(false),
     }
+}
+
+/// How much of the NPR rim light a vmat lets through: its constant rim mask
+/// (TextureRimLightMask1, green of g_tTintMaskRimLightMask), 1 when it sets none.
+/// shortcut: a painted rim mask (Rat King's cloak) counts as its mean, 0.16; export
+/// g_tTintMaskRimLightMask if a hero's rim shows in the wrong places.
+fn rim_mask(vmat: &Json) -> f32 {
+    if let Some(v) = vmat["VectorParams"]["TextureRimLightMask1"]
+        .get(1)
+        .and_then(Json::as_f64)
+    {
+        return v as f32;
+    }
+    let painted = vmat["TextureParams"]["g_tTintMaskRimLightMask"]
+        .as_str()
+        .is_some_and(|t| t.contains("rimmask"));
+    if painted { 0.16 } else { 1.0 }
 }
 
 /// Hero lighting of a pbr.vfx vmat with F_USE_NPR_LIGHTING: [1 or 2, transmissive colour (linear)];
@@ -754,7 +773,7 @@ struct G {
 };
 struct M {
     base: vec4<f32>, emissive: vec4<f32>, p: vec4<f32>, win: vec4<f32>, glow3: vec4<f32>,
-    acsb: vec4<f32>, tint: vec4<f32>, overlay: vec4<f32>, npr: vec4<f32>,
+    acsb: vec4<f32>, tint: vec4<f32>, overlay: vec4<f32>, npr: vec4<f32>, rim: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: G;
 @group(0) @binding(2) var lm_dc: texture_2d<f32>;
@@ -785,6 +804,7 @@ struct VO {
 };
 @group(0) @binding(7) var<storage, read> joints: array<mat4x4<f32>>;
 @group(0) @binding(8) var<storage, read> cubes: array<vec4<f32>>;
+@group(0) @binding(9) var scene_depth: texture_depth_2d;
 fn vertex(p: vec3<f32>, n: vec3<f32>, t: vec4<f32>, uv: vec2<f32>, c: vec4<f32>, lm: vec2<f32>,
           probe: vec3<f32>, uv1: vec2<f32>) -> VO {
     var o: VO;
@@ -867,11 +887,12 @@ fn at_luminance(c: vec3<f32>, avg: vec3<f32>, lum: f32) -> vec3<f32> {
 // the probe cube looked up along a toon-stepped direction, its brightness replaced by fixed
 // exposure targets (1 up, 0.5 sideways, 0.1 down) over the view exposure, plus the up face
 // through the transmissive colour.
-// shortcut: no direct lights, specular or rim light (the game's rim is depth-tested to a thin
-// silhouette edge, 0.5 units out; without that test it floods every grazing face); the primary
-// light leans 0.35 toward the camera from the sun direction (the game sets it in code).
+// The rim light: on up-facing (n.z > 0.2) edges turned from the camera, the lighting again at
+// strength 2, where `occ` (the depth test: background behind the edge) lets it through.
+// shortcut: no direct lights (the map's light_environment is 0) and no rim mask (the export has
+// no g_tTintMaskRimLightMask: taken as 1).
 fn npr_light(albedo: vec3<f32>, metal: f32, rough: f32, n: vec3<f32>, v: vec3<f32>, ao: f32,
-             actor: f32, tcol: vec3<f32>, nospec: bool) -> vec3<f32> {
+             actor: f32, tcol: vec3<f32>, nospec: bool, occ: f32) -> vec3<f32> {
     let a = u32(actor) * 6u;
     let exposure = g.curve1.w;
     // As client.dll sets g_vNPRPrimaryLightDirection: straight up, leaning 0.35 (the camera
@@ -911,7 +932,10 @@ fn npr_light(albedo: vec3<f32>, metal: f32, rough: f32, n: vec3<f32>, v: vec3<f3
         gate *= keep_metal;
     }
     let spec = bounce * (f0 * ab.x + ab.y) * gate;
-    return bounce * mix(vec3<f32>(1.0), mb, 0.25) * albedo * (1.0 - metal * keep_metal) + spec;
+    let rim = pow(saturate((dot(n, -v) + 0.7) / (1.7 * 1.7)), 0.7)
+        * select(0.0, 1.0, n.z > 0.2) * 2.0 * ao * occ;
+    return bounce * mix(vec3<f32>(1.0), mb, 0.25) * albedo * (1.0 - metal * keep_metal) + spec
+        + bounce * rim;
 }
 
 const PI = 3.14159265;
@@ -995,7 +1019,21 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     let nl = max(dot(n, l), 0.0);
     var col: vec3<f32>;
     if (m.npr.x > 0.5 && i.actor >= 0.0 && cubes[u32(i.actor) * 6u].x >= 0.0) {
-        col = npr_light(base.rgb, metal, rough, n, v, ao, i.actor, m.npr.yzw, m.npr.x > 1.5);
+        // The rim's depth test (pbr.vfx): the scene 0.5 units out along the normal (tilted up)
+        // must lie 2.5 to 3 units beyond this pixel.
+        var occ = 0.0;
+        if (i.hull < 0.5) {
+            let near = g.clip[2].w;
+            let size = vec2<f32>(textureDimensions(scene_depth));
+            let sp = vec4<f32>(i.w + normalize(mix(n, vec3<f32>(0.0, 0.0, 1.0), 0.5)) * 0.5, 1.0) * g.clip;
+            let uv = vec2<f32>(sp.x / sp.w * 0.5 + 0.5, 0.5 - sp.y / sp.w * 0.5);
+            let at = vec2<i32>(clamp(uv * size, vec2<f32>(0.0), size - 1.0));
+            let here = vec2<i32>(clamp(i.pos.xy, vec2<f32>(0.0), size - 1.0));
+            let far = near / max(textureLoad(scene_depth, at, 0), 1e-9);
+            let own = near / max(textureLoad(scene_depth, here, 0), 1e-9);
+            occ = smoothstep(0.0, 1.0, saturate((far - (2.5 + own)) / 0.5)) * m.rim.x;
+        }
+        col = npr_light(base.rgb, metal, rough, n, v, ao, i.actor, m.npr.yzw, m.npr.x > 1.5, occ);
     } else if (i.lm.x >= 0.0 && g.lm.z > 0.0) {
         // Source 2 SH2 lightmap (Source2Viewer lighting.slang, luminance mode, zonal term left
         // out): DC irradiance plus an L1 band whose direction is the packed texture. The result
@@ -1493,6 +1531,25 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             },
             storage(7, wgpu::ShaderStages::VERTEX),
             storage(8, vf),
+            wgpu::BindGroupLayoutEntry {
+                binding: 9,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ],
+    });
+    // The depth pre-pass binds only what the vertex shaders read.
+    let pre_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            uniform(0, vf),
+            storage(7, wgpu::ShaderStages::VERTEX),
+            storage(8, vf),
         ],
     });
     let tone_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1604,10 +1661,42 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    // The opaque scene's depth, drawn before the frame: the hero rim light tests it.
+    let scene_depth = target(
+        &gpu,
+        w,
+        h,
+        1,
+        DEPTH,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+    )
+    .create_view(&Default::default());
+    let pre_bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pre_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: gbuf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: joints_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: cubes_buf.as_entire_binding(),
+            },
+        ],
+    });
     let gbind = d.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &glayout,
         entries: &[
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: wgpu::BindingResource::TextureView(&scene_depth),
+            },
             wgpu::BindGroupEntry {
                 binding: 7,
                 resource: joints_buf.as_entire_binding(),
@@ -1812,6 +1901,58 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             }
         }
     }
+    // Depth pre-pass pipelines by (two-sided, skinned): opaque draws only, no colour.
+    let pre_pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&pre_layout)],
+        immediate_size: 0,
+    });
+    let pre_pipe = |two_sided: bool, skinned: bool| {
+        let rest = wgpu::VertexBufferLayout {
+            array_stride: (STRIDE * 4) as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &attrs,
+        };
+        let skin = wgpu::VertexBufferLayout {
+            array_stride: 32,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &skin_attrs,
+        };
+        d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(&pre_pl),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some(if skinned { "vs_skin" } else { "vs" }),
+                compilation_options: Default::default(),
+                buffers: &if skinned {
+                    vec![Some(rest), Some(skin)]
+                } else {
+                    vec![Some(rest)]
+                },
+            },
+            primitive: wgpu::PrimitiveState {
+                cull_mode: (!two_sided).then_some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let pre_pipes: HashMap<(bool, bool), wgpu::RenderPipeline> = [false, true]
+        .into_iter()
+        .flat_map(|a| [false, true].map(|b| (a, b)))
+        .map(|(a, b)| ((a, b), pre_pipe(a, b)))
+        .collect();
     // Effects: instanced quads, glows added, dark marks blended over (premultiplied).
     const SPRITES: usize = 16384;
     let sprite_buf = d.create_buffer(&wgpu::BufferDescriptor {
@@ -2147,6 +2288,41 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 }
 
                 let mut enc = d.create_command_encoder(&Default::default());
+                if !actors.is_empty() {
+                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: None,
+                        color_attachments: &[],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &scene_depth,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(0.0),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        ..Default::default()
+                    });
+                    pass.set_bind_group(0, &pre_bind, &[]);
+                    for (mi, mesh) in meshes.iter().enumerate() {
+                        let sk = gpu_meshes[mi].2.as_ref();
+                        pass.set_vertex_buffer(0, gpu_meshes[mi].0.slice(..));
+                        if let Some(sk) = sk {
+                            pass.set_vertex_buffer(1, sk.slice(..));
+                        }
+                        pass.set_index_buffer(
+                            gpu_meshes[mi].1.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        for &(mat, first, count, _, _) in &mesh.draws {
+                            let m = &mats[mat];
+                            if m.alpha != Alpha::Opaque {
+                                continue;
+                            }
+                            pass.set_pipeline(&pre_pipes[&(m.two_sided, sk.is_some())]);
+                            pass.draw_indexed(first..first + count, 0, 0..1);
+                        }
+                    }
+                }
                 {
                     let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: None,
