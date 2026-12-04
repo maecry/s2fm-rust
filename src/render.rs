@@ -2436,8 +2436,18 @@ fn rope_lookup(x: f32, rays: bool) -> f32 {
         // previous rgb * alpha to sRGB as the coordinate; its stepped gradient taken as sRGB)
         // for rgb, noise_gaussian multiplied into rgb at 0.7 (its alpha is 1), added
         // premultiplied.
-        // shortcut: noise_gaussian as its mean 0.4, so the 0.7 blend is * 0.58; the
-        // noise_flow_warp distortion and depth feathering left out.
+        // Depth feathered (PARTICLE_DEPTH_FEATHERING_ON_OPTIONAL, the PS decompiled): alpha
+        // times saturate((the distance along the view ray to the scene behind - min 20) /
+        // (max - min)), max 100 for the beam and 50 for the rays.
+        // shortcut: noise_gaussian as its sRGB-decoded mean 0.149 (the vtex's format not
+        // traced; 0.4 raw reads 3x too bright), so the 0.7 blend is * 0.405; the
+        // noise_flow_warp distortion and the feathering filter term ((1 - alpha) * max *
+        // filter, the filter not traced) left out.
+        let zs = g.clip[2].w / max(textureLoad(scene_depth, vec2<i32>(i.pos.xy), 0), 1e-9);
+        let zf = (vec4<f32>(i.w, 1.0) * g.clip).w;
+        let behind = distance(g.eye.xyz, i.w) * (zs / max(zf, 1e-3) - 1.0);
+        let fmax = select(100.0, 50.0, i.dark > 1.5);
+        let feather = saturate((behind - 20.0) / (fmax - 20.0));
         let uc = clamp(i.q.y * 0.5 / 0.75 + 0.5, 0.0, 1.0);
         var a = 1.0;
         var p = 1.0;
@@ -2450,7 +2460,7 @@ fn rope_lookup(x: f32, rays: bool) -> f32 {
         let s = select(1.055 * pow(p, 1.0 / 2.4) - 0.055, 12.92 * p, p <= 0.0031308);
         let gb = rope_lookup(s, i.dark > 1.5);
         let g = select(pow((gb + 0.055) / 1.055, 2.4), gb / 12.92, gb <= 0.04045);
-        return vec4<f32>(i.c.rgb * g * 0.405 * a, 0.0);
+        return vec4<f32>(i.c.rgb * g * 0.405 * a * feather, 0.0);
     }
     if (i.c.a > 4.5) {
         // A puddle: a disc with a wavy edge.
