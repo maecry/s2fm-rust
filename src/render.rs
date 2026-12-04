@@ -1174,7 +1174,10 @@ fn layer_albedo(c0: vec3<f32>, w: vec3<f32>, n0: vec3<f32>) -> vec3<f32> {
 fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     var uv = w.yz;
     if (k == 1) { uv = w.xz; } else if (k == 2) { uv = w.xy; }
-    return textureSample(t_overlay, s, vec2<f32>(uv.x, -uv.y) * m.overlay.z).rgb;
+    // environment_blend reads g_tColorWorldOverlay as sRGB (SrgbRead(true)); the slot is linear
+    // because windows keep a glow mask there.
+    let c = textureSample(t_overlay, s, vec2<f32>(uv.x, -uv.y) * m.overlay.z).rgb;
+    return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
 }
 
 @fragment fn fs(i: VO, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
@@ -1219,6 +1222,12 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         let near_z = g.clip[2].w / max(textureLoad(scene_depth, ip, 0), 1e-9);
         let own_z = g.clip[2].w / max(i.pos.z, 1e-9);
         if (own_z > near_z * 0.98 - 1.0) { ssao = textureLoad(ao_t, ip, 0).r; }
+    }
+    // S2FM_DEBUG=mat: the material index (rim.y), 4 bits in each of r, g, b (steps of 17/255,
+    // to survive the JPEG), untouched by the tone map; the run also prints every material's index.
+    if (g.fog.w > 4.5) {
+        let k = u32(m.rim.y);
+        return vec4<f32>(vec3<f32>(vec3<u32>(k & 15u, (k >> 4u) & 15u, (k >> 8u) & 15u)) * 17.0 / 255.0, 1.0);
     }
     // S2FM_DEBUG=ao: the screen AO.
     if (g.fog.w > 3.5) { return vec4<f32>(vec3<f32>(ssao), 1.0); }
@@ -1392,6 +1401,7 @@ struct SO {
     // * 2.8, clamped at the white point, then Hable.
     let w = vec3<f32>(g.curve1.z);
     let b = textureSampleLevel(bloom, bloom_s, p.xy / vec2<f32>(textureDimensions(hdr)), 0.0).rgb;
+    if (g.fog.w > 4.5) { return vec4<f32>(textureLoad(hdr, vec2<i32>(p.xy), 0).rgb, 1.0); }
     let e = max(textureLoad(hdr, vec2<i32>(p.xy), 0).rgb, vec3<f32>(0.0)) * g.curve1.w;
     let x = min((e + b * BLOOM_STRENGTH) * 2.8, w);
     return vec4<f32>(clamp(hable(x) / hable(w), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
@@ -1598,6 +1608,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         Ok("light") => 2.0,
         Ok("irr") => 3.0,
         Ok("ao") => 4.0,
+        Ok("mat") => 5.0,
         _ => 0.0,
     };
     // S2FM_FRAMES=6,990: draw only these frames (for comparing against SFM plates).
@@ -2138,7 +2149,10 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         [128, 128, 128, 255],
     ];
     let mut binds = Vec::new();
-    for m in &mats {
+    for (mi, m) in mats.iter().enumerate() {
+        if debug == 5.0 {
+            eprintln!("material {mi}: {}", m.name);
+        }
         for (k, p) in m.images.iter().enumerate() {
             let mips = p
                 .as_ref()
@@ -2150,6 +2164,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 .or_insert_with(|| texture(&gpu, mips, k == 0 || k == 3, fallbacks[k]));
         }
         let mut params = m.params;
+        params[9][1] = mi as f32;
         params[2][2] = if m.alpha == Alpha::Mask {
             params[2][2]
         } else {
