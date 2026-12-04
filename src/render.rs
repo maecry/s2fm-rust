@@ -1619,6 +1619,8 @@ fn effect_light_sums(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, ro
 @group(0) @binding(30) var jag_t: texture_2d<f32>;
 @group(0) @binding(31) var vor_t: texture_2d<f32>;
 @group(0) @binding(32) var thin_t: texture_2d<f32>;
+// water_burst's 36 frames in a 6 x 6 atlas (effects::SPLASH_FRAMES): luma, alpha.
+@group(0) @binding(33) var splash_t: texture_2d<f32>;
 struct Decaled { albedo: vec3<f32>, rough: f32, n: vec3<f32> }
 fn ground_decals(p: vec3<f32>, n0: vec3<f32>, albedo0: vec3<f32>, rough0: f32) -> Decaled {
     var albedo = albedo0;
@@ -2331,18 +2333,23 @@ struct SO {
     let e = normalize(g.eye.xyz - p);
     var w: vec3<f32>;
     var fade = 1.0;
-    if (c.a < 0.5 || (c.a > 3.5 && c.a < 4.5) || (c.a > 7.95 && c.a < 11.95)) {
+    if (c.a < 0.5 || (c.a > 3.5 && c.a < 4.5) || (c.a > 7.95 && c.a < 11.95) || c.a > 14.95) {
         var r = cross(e, vec3<f32>(0.0, 0.0, 1.0));
         if (length(r) < 1e-4) { r = vec3<f32>(1.0, 0.0, 0.0); }
         r = normalize(r);
         // The nibble icon rolls by axis.x.
-        let ro = select(0.0, axis.x, c.a > 8.95 && c.a < 9.95);
+        let ro = select(0.0, axis.x, (c.a > 8.95 && c.a < 9.95) || c.a > 14.95);
         let qr = vec2<f32>(q.x * cos(ro) - q.y * sin(ro), q.x * sin(ro) + q.y * cos(ro));
         w = p + (r * qr.x + cross(r, e) * qr.y) * size;
         if (c.a > 7.95 && c.a < 8.95 && axis.y > 0.0) {
             // A smoke puff faded by size on screen (m_bEnableFadingAndClamping's r / d).
             let rd = size / max(distance(g.eye.xyz, p), 1e-3);
             fade = saturate((axis.y - rd) / (axis.y - axis.x));
+        }
+        if (c.a > 14.95) {
+            // A water splash, faded by size on screen from 0.1 to 0.4.
+            let rd = size / max(distance(g.eye.xyz, p), 1e-3);
+            fade = saturate((0.4 - rd) / 0.3);
         }
 
     } else if (c.a > 12.95) {
@@ -2382,7 +2389,9 @@ struct SO {
     }
     o.q = q;
     // A smoke puff's alpha is packed in c.a (8 + 0.9 alpha).
-    o.c = vec4<f32>(c.rgb * fade, select(c.a, 8.0 + (c.a - 8.0) * fade, c.a > 7.95 && c.a < 8.95));
+    let base = floor(c.a + 0.05);
+    o.c = vec4<f32>(c.rgb * fade, select(c.a, base + (c.a - base) * fade,
+        (c.a > 7.95 && c.a < 8.95) || c.a > 14.95));
     // The puddle's darkness, or (rope strips) whether the beam's texture layers apply.
     o.dark = select(axis.w, axis.z, c.a > 5.5 && c.a < 6.5);
     o.w = w;
@@ -2408,6 +2417,31 @@ fn rope_lookup(x: f32, layers: f32) -> f32 {
 }
 
 @fragment fn fs_sprite(i: SO) -> @location(0) vec4<f32> {
+    if (i.c.a > 14.95) {
+        // A water splash (effects::explode_splash): water_burst's frame i.dark from its 6 x 6
+        // atlas (luma, alpha); its rgb through the lookup (luma(srgb(rgb * a)) through grey
+        // stops 106 @ 0.346, 128 @ 0.452, 145 @ 0.801, 180 @ 0.842, 236 @ 0.972, taken as
+        // sRGB); alpha blended premultiplied, depth feathered over 0..30.
+        if (max(abs(i.q.x), abs(i.q.y)) > 1.0) { discard; }
+        let f = i.dark;
+        let cell = vec2<f32>(f - floor(f / 6.0) * 6.0, floor(f / 6.0));
+        let la = textureSampleLevel(splash_t, sky_s, (cell + i.q * vec2<f32>(0.5, -0.5) + 0.5) / 6.0, 0.0).rg;
+        let x = pow(pow(la.x, 2.2) * la.y, 1.0 / 2.2);
+        var p = array<f32, 5>(0.346253, 0.452196, 0.801034, 0.842377, 0.971576);
+        var v = array<f32, 5>(106.0, 128.0, 145.0, 180.0, 236.0);
+        var gb = 0.0;
+        if (x >= p[4]) { gb = v[4]; } else if (x > p[0]) {
+            for (var k = 1; k < 5; k++) {
+                if (x <= p[k]) { gb = mix(v[k - 1], v[k], (x - p[k - 1]) / (p[k] - p[k - 1])); break; }
+            }
+        }
+        let gl = pow(gb / 255.0, 2.2);
+        let zs = g.clip[2].w / max(textureLoad(scene_depth, vec2<i32>(i.pos.xy), 0), 1e-9);
+        let zf = (vec4<f32>(i.w, 1.0) * g.clip).w;
+        let behind = distance(g.eye.xyz, i.w) * (zs / max(zf, 1e-3) - 1.0);
+        let a = la.y * (i.c.a - 15.0) / 0.9 * saturate(behind / 30.0);
+        return vec4<f32>(i.c.rgb * gl * a, a);
+    }
     if (i.c.a > 12.95) {
         // The cast spiral's ropes (effects::cast_spiral), U across (0 at the bottom), V along
         // from axis.w's packing: floor / 10 the V (hundredths), its last digit the voronoi's
@@ -3137,6 +3171,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             tex_entry(30, true),
             tex_entry(31, true),
             tex_entry(32, true),
+            tex_entry(33, true),
             wgpu::BindGroupLayoutEntry {
                 binding: 23,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3517,6 +3552,23 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         })
         .unwrap_or_else(|_| (1, 1, vec![0]));
     let thin_view = tex2d(tw, th, wgpu::TextureFormat::R8Unorm, &thin);
+    // water_burst's frames, 64 x 64 each, in a 6 x 6 atlas.
+    let mut splash = vec![0u8; 384 * 384 * 2];
+    for f in 0..36usize {
+        let Ok(i) = ptex(&crate::effects::SPLASH_FRAMES.replace("{}", &f.to_string())) else {
+            continue;
+        };
+        let i =
+            image::imageops::resize(&i.to_rgba8(), 64, 64, image::imageops::FilterType::Triangle);
+        let (cx, cy) = (f % 6 * 64, f / 6 * 64);
+        for (x, y, p) in i.enumerate_pixels() {
+            let l = (p[0] as u32 * 54 + p[1] as u32 * 183 + p[2] as u32 * 19) >> 8;
+            let o = ((cy + y as usize) * 384 + cx + x as usize) * 2;
+            splash[o] = l as u8;
+            splash[o + 1] = p[3];
+        }
+    }
+    let splash_view = tex2d(384, 384, wgpu::TextureFormat::Rg8Unorm, &splash);
     let decal_views = crate::effects::DECAL_TEXTURES.map(|f| {
         let img = grey(f);
         d.create_texture_with_data(
@@ -3700,6 +3752,10 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             wgpu::BindGroupEntry {
                 binding: 32,
                 resource: wgpu::BindingResource::TextureView(&thin_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 33,
+                resource: wgpu::BindingResource::TextureView(&splash_view),
             },
         ],
     });
