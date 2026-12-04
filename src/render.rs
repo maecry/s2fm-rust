@@ -1621,6 +1621,8 @@ fn effect_light_sums(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, ro
 @group(0) @binding(32) var thin_t: texture_2d<f32>;
 // water_burst's 36 frames in a 6 x 6 atlas (effects::SPLASH_FRAMES): luma, alpha.
 @group(0) @binding(33) var splash_t: texture_2d<f32>;
+// water_splash_shear's 16 frames in a 4 x 4 atlas (effects::SHEAR_FRAMES): luma, alpha.
+@group(0) @binding(34) var shear_t: texture_2d<f32>;
 struct Decaled { albedo: vec3<f32>, rough: f32, n: vec3<f32> }
 fn ground_decals(p: vec3<f32>, n0: vec3<f32>, albedo0: vec3<f32>, rough0: f32) -> Decaled {
     var albedo = albedo0;
@@ -2349,7 +2351,7 @@ struct SO {
         if (c.a > 14.95) {
             // A water splash, faded by size on screen from 0.1 to 0.4.
             let rd = size / max(distance(g.eye.xyz, p), 1e-3);
-            fade = saturate((0.4 - rd) / 0.3);
+            fade = select(saturate((0.4 - rd) / 0.3), saturate((0.3 - rd) / 0.2), c.a > 15.95);
         }
 
     } else if (c.a > 12.95) {
@@ -2417,6 +2419,16 @@ fn rope_lookup(x: f32, layers: f32) -> f32 {
 }
 
 @fragment fn fs_sprite(i: SO) -> @location(0) vec4<f32> {
+    if (i.c.a > 15.95) {
+        // A water spray (effects::explode_spray): water_splash_shear's frame i.dark from its
+        // 4 x 4 atlas (luma taken as sRGB, alpha), alpha blended premultiplied.
+        if (max(abs(i.q.x), abs(i.q.y)) > 1.0) { discard; }
+        let f = i.dark;
+        let cell = vec2<f32>(f - floor(f / 4.0) * 4.0, floor(f / 4.0));
+        let la = textureSampleLevel(shear_t, sky_s, (cell + i.q * vec2<f32>(0.5, -0.5) + 0.5) / 4.0, 0.0).rg;
+        let a = la.y * (i.c.a - 16.0) / 0.9;
+        return vec4<f32>(i.c.rgb * pow(la.x, 2.2) * a, a);
+    }
     if (i.c.a > 14.95) {
         // A water splash (effects::explode_splash): water_burst's frame i.dark from its 6 x 6
         // atlas (luma, alpha); its rgb through the lookup (luma(srgb(rgb * a)) through grey
@@ -3172,6 +3184,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             tex_entry(31, true),
             tex_entry(32, true),
             tex_entry(33, true),
+            tex_entry(34, true),
             wgpu::BindGroupLayoutEntry {
                 binding: 23,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3569,6 +3582,27 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         }
     }
     let splash_view = tex2d(384, 384, wgpu::TextureFormat::Rg8Unorm, &splash);
+    // water_splash_shear's frames, 128 x 128 each, in a 4 x 4 atlas.
+    let mut shear = vec![0u8; 512 * 512 * 2];
+    for f in 0..16usize {
+        let Ok(i) = ptex(&crate::effects::SHEAR_FRAMES.replace("{}", &f.to_string())) else {
+            continue;
+        };
+        let i = image::imageops::resize(
+            &i.to_rgba8(),
+            128,
+            128,
+            image::imageops::FilterType::Triangle,
+        );
+        let (cx, cy) = (f % 4 * 128, f / 4 * 128);
+        for (x, y, p) in i.enumerate_pixels() {
+            let l = (p[0] as u32 * 54 + p[1] as u32 * 183 + p[2] as u32 * 19) >> 8;
+            let o = ((cy + y as usize) * 512 + cx + x as usize) * 2;
+            shear[o] = l as u8;
+            shear[o + 1] = p[3];
+        }
+    }
+    let shear_view = tex2d(512, 512, wgpu::TextureFormat::Rg8Unorm, &shear);
     let decal_views = crate::effects::DECAL_TEXTURES.map(|f| {
         let img = grey(f);
         d.create_texture_with_data(
@@ -3756,6 +3790,10 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             wgpu::BindGroupEntry {
                 binding: 33,
                 resource: wgpu::BindingResource::TextureView(&splash_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 34,
+                resource: wgpu::BindingResource::TextureView(&shear_view),
             },
         ],
     });

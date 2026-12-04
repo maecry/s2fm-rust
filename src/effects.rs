@@ -837,6 +837,138 @@ fn explode_splash(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<Sp
     }
 }
 
+/// water_splash_shear's 16 frames (`{}` the frame), under the particle-textures export
+/// (`explode_spray`).
+pub const SHEAR_FRAMES: &str =
+    "materials/particle/water_splash/water_splash_shear/water_splash_shear_seq0_{}.png";
+
+/// ratking_standard_bearer_explode_water_main.vpcf's particles (a child of the banner's
+/// explosion) at collection age `age`, as offsets from control point 0: 60 a second for 0.75 s,
+/// particle j born at j / 60, thrown up at 1500 times control point 5's x then (a curve over
+/// the collection's age, 1 until 0.62 s, 0 by 1 s), Verlet with drag 0.08 and gravity -1000,
+/// living 0.3 s. Born time and offset, oldest first.
+fn water_main(age: f32) -> Vec<(f32, [f32; 3])> {
+    const CP5: &[Key] = &[
+        [0.0, 1.0, 0.0, 0.0],
+        [0.620093, 1.0, -0.059437, -0.059437],
+        [1.0, 0.0, -2.632223, -2.632223],
+    ];
+    let dt = 1.0 / 30.0;
+    (0..45)
+        .filter_map(|j| {
+            let born = j as f32 / 60.0;
+            let a = age - born;
+            if !(0.0..0.3).contains(&a) {
+                return None;
+            }
+            let mut z = 0.0;
+            let mut m = 1500.0 * curve(CP5, born) * dt;
+            let mut left = a;
+            while left > 0.0 {
+                let step = left.min(dt);
+                m = m * 0.92f32.powf(30.0 * step) * step / dt - step * step * 1000.0;
+                z += m;
+                left -= step;
+            }
+            Some((born, [0.0, 0.0, z]))
+        })
+        .collect()
+}
+
+/// ratking_standard_bearer_explode_water_spray.vpcf (a child of water_main): 45 a second for
+/// 0.5 s from the first update, each born at one of water_main's live particles (taken in turn,
+/// C_INIT_CreateFromParentParticles' default) offset (-50 -50 50)..(50 50 75), with velocity
+/// noise (-100 -100 20)..(100 100 100); Verlet with drag 0.08 and gravity -800; living
+/// 0.6..1.5 s (biased, -0.445); radius 10..25 (biased, -0.62) times a curve over its life
+/// (0 -> 3); alpha 0.95..1 (biased, -0.455) times one over its life; rolled 0..180 degrees;
+/// colour a gradient over its life ([242 238 222] at 0.17, [152 141 109] at 0.40, [128 115
+/// 79]). C_OP_RenderSprites (shape 16): water_splash_shear fitted to its life 1.5 times
+/// (ANIMATION_TYPE_FIT_LIFETIME), self-illum 1, diffuse 0, add self 1 (a gain of 2), alpha
+/// blended, faded by size 0.1 -> 0.3.
+/// shortcut: the velocity noise as uniform; no velocity from the parent (m_flVelocityScale's
+/// default not traced); the yaw flip left out.
+fn explode_spray(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
+    const RADIUS: &[Key] = &[
+        [0.0, 0.0, 8.97897, 8.97897],
+        [0.210572, 1.89072, 3.74112, 3.74112],
+        [0.784, 2.93304, 1.40517, 1.40517],
+        [1.0, 3.0, 0.31, 0.31],
+    ];
+    const ALPHA: &[Key] = &[
+        [0.0, 0.0, 2.5092, 2.5092],
+        [0.054743, 0.13736, 5.29488, 5.29488],
+        [0.188862, 1.0, 0.045767, 0.045767],
+        [0.760921, 0.16968, -1.23284, -1.23284],
+        [1.0, 0.0, -0.709725, -0.709725],
+    ];
+    let dt = 1.0 / 30.0;
+    let lin = |c: f32| crate::vmat::srgb_to_linear(c / 255.0);
+    let stops = [
+        (0.173127f32, [242.0f32, 238.0, 222.0]),
+        (0.395349, [152.0, 141.0, 109.0]),
+        (1.0, [128.0, 115.0, 79.0]),
+    ];
+    for k in 0..23u32 {
+        let born = k as f32 / 45.0;
+        let a = age - born;
+        if a <= 0.0 {
+            continue;
+        }
+        let h = |n: u32| hash(seed ^ k.wrapping_mul(0x5851_f42d) ^ n.wrapping_mul(0x4c95_7f2d));
+        let life = 0.6 + 0.9 * bias(h(1), (1.0 - 0.445) / 2.0);
+        if a >= life {
+            continue;
+        }
+        let parents = water_main(born);
+        if parents.is_empty() {
+            continue;
+        }
+        let x = a / life;
+        let base = parents[k as usize % parents.len()].1;
+        let mut p = [
+            base[0] - 50.0 + 100.0 * h(2),
+            base[1] - 50.0 + 100.0 * h(3),
+            base[2] + 50.0 + 25.0 * h(4),
+        ];
+        let vel = [
+            -100.0 + 200.0 * h(5),
+            -100.0 + 200.0 * h(6),
+            20.0 + 80.0 * h(7),
+        ];
+        let mut m = vel.map(|c| c * dt);
+        let mut left = a;
+        while left > 0.0 {
+            let step = left.min(dt);
+            let kd = 0.92f32.powf(30.0 * step) * step / dt;
+            m = [0, 1, 2].map(|i| m[i] * kd - if i == 2 { step * step * 800.0 } else { 0.0 });
+            p = [0, 1, 2].map(|i| p[i] + m[i]);
+            left -= step;
+        }
+        let radius = (10.0 + 15.0 * bias(h(8), (1.0 - 0.62) / 2.0)) * curve(RADIUS, x);
+        let alpha =
+            ((0.95 + 0.05 * bias(h(9), (1.0 - 0.455) / 2.0)) * curve(ALPHA, x)).clamp(0.0, 1.0);
+        let i = stops.iter().position(|s| x < s.0).unwrap_or(2);
+        let c = if i == 0 {
+            stops[0].1.map(lin)
+        } else {
+            let (s0, s1) = (stops[i - 1], stops[i]);
+            let w = ((x - s0.0) / (s1.0 - s0.0)).clamp(0.0, 1.0);
+            [0, 1, 2].map(|n| lin(s0.1[n] + (s1.1[n] - s0.1[n]) * w))
+        };
+        out.push(Sprite {
+            pos: [p0[0] + p[0], p0[1] + p[1], p0[2] + p[2]],
+            size: radius,
+            colour: [c[0] * 2.0, c[1] * 2.0, c[2] * 2.0, 16.0 + 0.9 * alpha],
+            axis: [
+                h(10) * std::f32::consts::PI,
+                0.0,
+                0.0,
+                ((x * 1.5).fract() * 16.0).floor(),
+            ],
+        });
+    }
+}
+
 /// The cast spiral's textures (`cast_spiral`), under the particle-textures export:
 /// beam_jagged_03, noise_voronoi_tiled_alphatest and drifter_tracer_thin_beam.
 pub const SPIRAL_TEXTURES: [&str; 3] = [
@@ -1153,7 +1285,8 @@ fn nibble_glow(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
 /// alpha-blended rope strip along `axis.xyz` (rgb premultiplied): half length `axis.w`, half
 /// width `size`, 8 + 0.9 alpha a lit smoke puff facing the camera (rgb premultiplied, times
 /// the light there; faded by size on screen from axis.x to axis.y when axis.y is set, its
-/// texture at UV scale axis.w, 0 taken as 1), 15 + 0.9 alpha a water splash facing the camera
+/// texture at UV scale axis.w, 0 taken as 1), 16 + 0.9 alpha a water spray facing the camera
+/// (`explode_spray`: as 15, water_splash_shear's frames), 15 + 0.9 alpha a water splash facing the camera
 /// (`explode_splash`: rolled by axis.x, its frame axis.w, colour unpremultiplied), 13 + 0.9 alpha and 14 + 0.9 alpha the cast
 /// spiral's upright rope steps (`cast_spiral`: half the step in axis.xyz, half width `size`,
 /// colour unpremultiplied, axis.w packed), 12 + 0.9 alpha a water streak along `axis.xyz`
@@ -1664,6 +1797,7 @@ impl System {
                         explode_beam(f(p0), age as f32, out);
                         explode_streaks(f(p0), size, age as f32, self.el as u32, out);
                         explode_splash(f(p0), size, age as f32, self.el as u32, out);
+                        explode_spray(f(p0), age as f32, self.el as u32, out);
                         continue;
                     }
                     let name = self.file.rsplit('/').next().unwrap_or("");
