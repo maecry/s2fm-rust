@@ -730,20 +730,25 @@ fn load_file(
 /// The bloom amount a material writes to the G-buffer (avg.w): pbr's PS, with
 /// F_OVERRIDE_BLOOM_AMOUNT, writes saturate(g_flOverrideBloomAmount1 * self-illum mask * 0.05)
 /// (the mask taken in the shader), which bloom_downsample reads; 0 without, -1 for blended
-/// materials, whose alpha stays their opacity.
+/// materials, whose alpha stays their opacity. environment_layer's PS (decompiled) writes its
+/// g_flOverrideBloomAmount1 as is, with no flag or mask: given here over 0.05.
 /// Windows take theirs in `windows`.
 /// shortcut: environment_blend writes it too, mixed by its layer weights; not drawn yet.
 fn bloom_amount(vmat: &Json, alpha: Alpha) -> f32 {
     if matches!(alpha, Alpha::Blend | Alpha::Glass) {
         return -1.0;
     }
+    let amount = vmat["FloatParams"]["g_flOverrideBloomAmount1"]
+        .as_f64()
+        .unwrap_or(0.0) as f32;
+    if vmat["ShaderName"].as_str() == Some("environment_layer.vfx") {
+        return amount / 0.05;
+    }
     let on = vmat["IntParams"]["F_OVERRIDE_BLOOM_AMOUNT"].as_i64() == Some(1);
     if vmat["ShaderName"].as_str() != Some("pbr.vfx") || !on {
         return 0.0;
     }
-    vmat["FloatParams"]["g_flOverrideBloomAmount1"]
-        .as_f64()
-        .unwrap_or(0.0) as f32
+    amount
 }
 
 /// How a map material's vertex shader reads the vertex colour (COLOR_0, sRGB) and the draw's
