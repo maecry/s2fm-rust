@@ -1315,9 +1315,9 @@ struct G {
     // The effects' spot lights (effects::Light), three rows each: [pos, range], [colour,
     // tan phi], [dir, inner]; unused ones black.
     lights: array<vec4<f32>, 12>,
-    // The effects' ground decals (effects::Decal), two rows each: [centre, radius], [colour,
-    // opacity]; texture k = decal k. Unused ones have opacity 0.
-    decals: array<vec4<f32>, 4>,
+    // The effects' ground decals (effects::Decal), three rows each: [centre, radius], [colour,
+    // opacity], [yaw, age]; kind k = decal k. Unused ones have opacity 0.
+    decals: array<vec4<f32>, 9>,
 };
 struct M {
     base: vec4<f32>, emissive: vec4<f32>, p: vec4<f32>, win: vec4<f32>, glow3: vec4<f32>,
@@ -1573,24 +1573,53 @@ fn effect_lights(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, me
 // by it (SrcAlpha / InvSrcAlpha), metalness and normal untouched.
 @group(0) @binding(25) var decal0_t: texture_2d<f32>;
 @group(0) @binding(26) var decal1_t: texture_2d<f32>;
-fn ground_decals(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, rough: f32) -> vec4<f32> {
-    var out = vec4<f32>(albedo, rough);
-    for (var k = 0u; k < 2u; k++) {
-        let a = g.decals[k * 2u];
-        let b = g.decals[k * 2u + 1u];
+// The exploded aura's ooze (ratking_standard_bearer_exploded_ground_projected: biplanar, so on
+// ground a plain top-down projection; F_MULTIPLY_ALBEDO): opacity alpha * (0.768 + 0.232
+// n.z^1.34) * an edge fade over 0.473 of the box, then cut off: min((tex alpha + a - 1) / 0.117,
+// 1); the albedo times mix(1, colour image, a), the roughness toward the roughness image by
+// 0.892 a.
+// shortcut: its ripples (g_bRipples: the normal bent by rings 75 and 200 per box, decompiled)
+// are left out: the SFM plate shows none, and adding them reads worse (banner 0.390 -> 0.397).
+@group(0) @binding(27) var ooze_t: texture_2d<f32>;
+@group(0) @binding(28) var ooze_rough_t: texture_2d<f32>;
+struct Decaled { albedo: vec3<f32>, rough: f32, n: vec3<f32> }
+fn ground_decals(p: vec3<f32>, n0: vec3<f32>, albedo0: vec3<f32>, rough0: f32) -> Decaled {
+    var albedo = albedo0;
+    var rough = rough0;
+    var n = n0;
+    for (var k = 0u; k < 3u; k++) {
+        let a = g.decals[k * 3u];
+        let b = g.decals[k * 3u + 1u];
+        let c = g.decals[k * 3u + 2u];
         if (b.w <= 0.0) { continue; }
         let d = p - a.xyz;
-        let l = vec3<f32>(0.5 - d.x / (2.0 * a.w), 0.5 - d.y / (2.0 * a.w), 0.5 + d.z / 300.0);
+        let cs = cos(c.x);
+        let sn = sin(c.x);
+        let xd = -vec2<f32>(cs, sn);
+        let yd = -vec2<f32>(-sn, cs);
+        let l = vec3<f32>(0.5 + dot(d.xy, xd) / (2.0 * a.w), 0.5 + dot(d.xy, yd) / (2.0 * a.w),
+                          0.5 + d.z / 300.0);
         if (any(l < vec3<f32>(0.0)) || any(l > vec3<f32>(1.0))) { continue; }
         let e = min(l, 1.0 - l);
+        let em = min(e.x, min(e.y, e.z));
         let uv = vec2<f32>(l.x, 1.0 - l.y);
+        if (k == 2u) {
+            let t = textureSampleLevel(ooze_t, sky_s, uv, 0.0);
+            var o = b.w * (0.768 + 0.232 * pow(saturate(n.z), 1.34))
+                * smoothstep(0.0, 1.0, saturate(em / 0.473));
+            o = min((t.a + o - 1.0) / 0.117, 1.0);
+            if (o < 1.0 / 255.0) { continue; }
+            albedo *= mix(vec3<f32>(1.0), t.rgb * b.rgb, o);
+            rough = mix(rough, textureSampleLevel(ooze_rough_t, sky_s, uv, 0.0).r, 0.892 * o);
+            continue;
+        }
         var tex = textureSampleLevel(decal0_t, sky_s, uv, 0.0).r;
         if (k == 1u) { tex = textureSampleLevel(decal1_t, sky_s, uv, 0.0).r; }
-        let o = b.w * (0.1 + 0.9 * saturate(n.z))
-            * smoothstep(0.0, 1.0, saturate(min(e.x, min(e.y, e.z)) / 0.05)) * tex;
-        out = mix(out, vec4<f32>(b.rgb, 0.502), o);
+        let o = b.w * (0.1 + 0.9 * saturate(n.z)) * smoothstep(0.0, 1.0, saturate(em / 0.05)) * tex;
+        albedo = mix(albedo, b.rgb, o);
+        rough = mix(rough, 0.502, o);
     }
-    return out;
+    return Decaled(albedo, rough, n);
 }
 struct EnvSpec { c: vec3<f32>, norm: f32, acc: f32 }
 // The deferred lighting shader's env map loop: front to back, each map taking smoothstep(its
@@ -1994,12 +2023,13 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     let tt = normalize(i.t.xyz - nn * dot(nn, i.t.xyz));
     let bb = cross(nn, tt) * i.t.w;
     let tn = textureSample(t_nrm, s, uvl).xyz * 2.0 - 1.0;
-    let n = normalize(tt * tn.x + bb * tn.y + nn * tn.z);
+    var n = normalize(tt * tn.x + bb * tn.y + nn * tn.z);
     // The effects' ground decals write the G-buffer of world surfaces before lighting.
     if (i.actor < 0.0 && !win) {
         let dc = ground_decals(i.w, n, base.rgb, rough);
-        base = vec4<f32>(dc.rgb, base.a);
-        rough = dc.w;
+        base = vec4<f32>(dc.albedo, base.a);
+        rough = dc.rough;
+        n = dc.n;
     }
     let v = normalize(g.eye.xyz - i.w);
     let l = -normalize(g.sun_dir.xyz);
@@ -2769,6 +2799,8 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             tex_entry(24, true),
             tex_entry(25, true),
             tex_entry(26, true),
+            tex_entry(27, true),
+            tex_entry(28, true),
             wgpu::BindGroupLayoutEntry {
                 binding: 23,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3058,11 +3090,61 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         bytes(&lut),
     );
     let brdf_view = brdf_tex.create_view(&Default::default());
-    // The effects' ground decal textures (grey; a 1x1 black stand-in when missing).
-    let decal_views = crate::effects::DECAL_TEXTURES.map(|f| {
-        let img = image::open(assets.join("deadlock/particle-textures").join(f))
+    // The effects' ground decal textures (grey; a 1x1 black stand-in when missing), and the
+    // ooze's colour (sRGB) with its translucency in alpha.
+    let ptex = |f: &str| image::open(assets.join("deadlock/particle-textures").join(f));
+    let grey = |f: &str| {
+        ptex(f)
             .map(|i| i.to_luma8())
-            .unwrap_or_else(|_| image::GrayImage::new(1, 1));
+            .unwrap_or_else(|_| image::GrayImage::new(1, 1))
+    };
+    let [oc, oa, or] = crate::effects::OOZE_TEXTURES;
+    let ooze = match (ptex(oc).map(|i| i.to_rgb8()), grey(oa)) {
+        (Ok(c), a) if a.dimensions() == c.dimensions() => {
+            image::RgbaImage::from_fn(c.width(), c.height(), |x, y| {
+                let p = c.get_pixel(x, y);
+                image::Rgba([p[0], p[1], p[2], a.get_pixel(x, y)[0]])
+            })
+        }
+        _ => image::RgbaImage::new(1, 1),
+    };
+    let tex2d = |w: u32, h: u32, format, data: &[u8]| {
+        d.create_texture_with_data(
+            &gpu.queue,
+            &wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            data,
+        )
+        .create_view(&Default::default())
+    };
+    let ooze_view = tex2d(
+        ooze.width(),
+        ooze.height(),
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        ooze.as_raw(),
+    );
+    let orough = grey(or);
+    let ooze_rough_view = tex2d(
+        orough.width(),
+        orough.height(),
+        wgpu::TextureFormat::R8Unorm,
+        orough.as_raw(),
+    );
+    let decal_views = crate::effects::DECAL_TEXTURES.map(|f| {
+        let img = grey(f);
         d.create_texture_with_data(
             &gpu.queue,
             &wgpu::TextureDescriptor {
@@ -3220,6 +3302,14 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             wgpu::BindGroupEntry {
                 binding: 26,
                 resource: wgpu::BindingResource::TextureView(&decal_views[1]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 27,
+                resource: wgpu::BindingResource::TextureView(&ooze_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 28,
+                resource: wgpu::BindingResource::TextureView(&ooze_rough_view),
             },
         ],
     });
@@ -4153,11 +4243,13 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 for sys in &systems {
                     sys.decals(doc, &ch, t, &mut decals);
                 }
-                for k in 0..2 {
-                    g.extend(decals.iter().find(|d| d.tex == k).map_or([0.0; 8], |d| {
+                for k in 0..3 {
+                    g.extend(decals.iter().find(|d| d.tex == k).map_or([0.0; 12], |d| {
                         let [x, y, z] = d.centre;
                         let [r, gg, b] = d.colour;
-                        [x, y, z, d.radius, r, gg, b, d.opacity]
+                        [
+                            x, y, z, d.radius, r, gg, b, d.opacity, d.yaw, d.age, 0.0, 0.0,
+                        ]
                     }));
                 }
                 gpu.queue.write_buffer(&gbuf, 0, bytes(&g));
