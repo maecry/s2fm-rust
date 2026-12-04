@@ -588,8 +588,7 @@ fn explode_beam(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
 /// (taken as 1 at birth) times a curve over its life (0.99 -> 0), the renderer's softness 0
 /// (particles.dll: m_flAlphaReferenceSoftness's literal 0, the PS's smoothstep then a step).
 /// shortcut: the textures as shape 12's table of their thresholded mean; field 39's default
-/// (1) not traced; the window term, the fading by size (0.1..0.3) and the biases' exact form
-/// (Schlick's, as `swarm_rats`) left out.
+/// (1) not traced; the window term and the fading by size (0.1..0.3) left out.
 fn explode_streaks(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<Sprite>) {
     const RADIUS: &[Key] = &[
         [0.0, 1.0, 0.4316, 0.4316],
@@ -695,7 +694,7 @@ fn explode_streaks(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<S
 /// alpha-weighted mean 0.435), and at 0.7 the radius smoke_soft at UV scale 2 through its colour
 /// lookup (mean 0.28), times [225 213 199] and 1 + add self 1.
 /// shortcut: the layer chains taken as their means (the lookups' sRGB-ness as for the swarm
-/// dust); the biases as Schlick's (see `swarm_rats`); one random for the colour; the UV
+/// dust); one random for the colour; the UV
 /// distortions, the sequences' own shapes and the depth feathering (25) left out.
 fn explode_dust(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<Sprite>) {
     const GROW: &[Key] = &[
@@ -1111,7 +1110,8 @@ fn hash(mut x: u32) -> f32 {
     x as f32 / u32::MAX as f32
 }
 
-/// Schlick's bias of `x` in 0..1 toward 0 (b < 0.5) or 1 (b > 0.5).
+/// PF_TYPE_RANDOM_BIASED's PF_BIAS_TYPE_STANDARD (particles.dll, decompiled): Schlick's bias of
+/// `x` in 0..1 with b = (parameter + 1) / 2, toward the vpcf's min (b < 0.5) or max.
 fn bias(x: f32, b: f32) -> f32 {
     x / ((1.0 / b - 2.0) * (1.0 - x) + 1.0)
 }
@@ -1152,8 +1152,7 @@ fn yaw_quat(a: f32) -> [f32; 4] {
 /// a second.
 /// shortcut: stepped at 30 a second with control point 0 held still; the turn moves the
 /// rat and its previous position alike, so it adds no momentum (not traced); the
-/// velocity noise taken as uniform; the bias as Schlick's x / ((1 / b - 2)(1 - x) + 1) with
-/// b = 0.5 + parameter / 2 (not traced); tint and skins left out.
+/// velocity noise taken as uniform; tint and skins left out.
 fn swarm_rats(p0: [f32; 3], stacks: f32, reach: f32, age: f32, seed: u32, out: &mut Vec<Rat>) {
     const SCALE: &[Key] = &[
         [0.0, 0.0, 0.0, 0.0],
