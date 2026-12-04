@@ -3,6 +3,8 @@ pub mod bake;
 pub mod dmx;
 pub mod gltf;
 #[cfg(feature = "render")]
+pub mod probes;
+#[cfg(feature = "render")]
 pub mod render;
 pub mod shot;
 pub mod timeline;

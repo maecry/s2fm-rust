@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use wgpu::util::DeviceExt;
 
-/// Vertex: Source-inch position, normal, tangent (xyz, w = bitangent sign), uv, colour.
-const STRIDE: usize = 16;
+/// Vertex: Source-inch position, normal, tangent (xyz, w = bitangent sign), uv, colour,
+/// lightmap uv (-1 when the primitive has none), probe irradiance (r = -1: none).
+const STRIDE: usize = 21;
 const MSAA: u32 = 4;
 /// shortcut: textures are capped at this size (plenty for 1080p); raise it for close-ups.
 const MAX_TEX: u32 = 2048;
@@ -44,6 +45,11 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
         _ => Alpha::Opaque,
     };
     let unlit = m["extensions"].get("KHR_materials_unlit").is_some();
+    // Some map overlays export an all-zero tint where the object had none: draw them untinted.
+    let mut base: [f32; 4] = std::array::from_fn(|i| f(&pbr["baseColorFactor"], i, 1.0));
+    if base[..3] == [0.0; 3] {
+        base[..3].copy_from_slice(&[1.0; 3]);
+    }
     Material {
         images: [
             g.image(file, &pbr["baseColorTexture"]),
@@ -52,7 +58,7 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
             g.image(file, &m["emissiveTexture"]),
         ],
         params: [
-            std::array::from_fn(|i| f(&pbr["baseColorFactor"], i, 1.0)),
+            base,
             [
                 f(&m["emissiveFactor"], 0, 0.0),
                 f(&m["emissiveFactor"], 1, 0.0),
@@ -113,6 +119,13 @@ fn load_file(path: &Path, mats: &mut Vec<Material>) -> Result<Mesh, String> {
                 attr("TEXCOORD_0"),
                 attr("COLOR_0"),
             );
+            // Source2Viewer names the lightmap UV like any other 2D TEXCOORD_n (n >= 1, draw-call
+            // order). shortcut: guessed as the last of TEXCOORD_1/2 that stays inside the atlas;
+            // read the material's vertex shader inputs if surfaces come out lit wrongly.
+            let lm = ["TEXCOORD_2", "TEXCOORD_1"]
+                .iter()
+                .filter_map(|k| attr(k))
+                .find(|(u, n)| *n == 2 && u.iter().all(|x| (-1e-4..=1.0001).contains(x)));
             let tp = |x: f64, y: f64, z: f64, w: f64| {
                 [
                     m[0] * x + m[4] * y + m[8] * z + m[12] * w,
@@ -153,11 +166,18 @@ fn load_file(path: &Path, mats: &mut Vec<Material>) -> Result<Mesh, String> {
                     ],
                     _ => [1.0; 4],
                 };
+                // Merged map meshes give all-zero colour to parts that had no vertex paint.
+                let c = if c == [0.0; 4] { [1.0; 4] } else { c };
                 mesh.verts.extend(p);
                 mesh.verts
                     .extend([n[2], n[0], n[1], t[2], t[0], t[1], tw].map(|x| x as f32));
                 mesh.verts.extend([u as f32, vv as f32]);
                 mesh.verts.extend(c.map(|x| x as f32));
+                mesh.verts.extend(match &lm {
+                    Some((u, _)) => [u[v * 2] as f32, u[v * 2 + 1] as f32],
+                    None => [-1.0, -1.0],
+                });
+                mesh.verts.extend([-1.0, 0.0, 0.0]);
             }
             let start = mesh.indices.len() as u32;
             match p["indices"].as_u64().and_then(|a| g.read(a as usize)) {
@@ -173,6 +193,95 @@ fn load_file(path: &Path, mats: &mut Vec<Material>) -> Result<Mesh, String> {
         }
     }
     Ok(mesh)
+}
+
+/// The lightmap atlas side, in texels (directional_irradiance_sh2_*.vtex_c).
+const ATLAS: f32 = 8192.0;
+
+/// First texel of the lightmap cut for atlas `rect` (u0, v0, u1, v1), and its end (exclusive).
+fn cut(rect: [f32; 4], w: u32, h: u32) -> ([u32; 2], [u32; 2]) {
+    let px = |u: f32, n: u32| ((u * n as f32) as u32).min(n);
+    (
+        [
+            px(rect[0], w).saturating_sub(1),
+            px(rect[1], h).saturating_sub(1),
+        ],
+        [(px(rect[2], w) + 2).min(w), (px(rect[3], h) + 2).min(h)],
+    )
+}
+
+/// The map's baked lighting, decoded by the Source2Viewer CLI next to its `.vtex_c` files:
+/// irradiance (HDR) and its direction, cut to atlas `rect`.
+/// Returns width, height, irradiance as RGBA f16 bits, direction as RGBA8.
+fn lightmaps(dir: &Path, rect: [f32; 4]) -> Result<(u32, u32, Vec<u16>, Vec<u8>), String> {
+    let open = |n: &str| {
+        let p = dir.join(n);
+        let mut r = image::ImageReader::open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        r.no_limits(); // the 8192^2 float atlas is over the default 512 MB
+        r.decode().map_err(|e| format!("{}: {e}", p.display()))
+    };
+    let dc = open("directional_irradiance_sh2_dc.exr")?.into_rgba32f();
+    let lum = open("directional_irradiance_sh2_lum.png")?.into_rgba8();
+    let (w, h) = dc.dimensions();
+    if lum.dimensions() != (w, h) || w as f32 != ATLAS || h as f32 != ATLAS {
+        return Err(format!(
+            "{}: lightmaps are not {ATLAS} square",
+            dir.display()
+        ));
+    }
+    let ([x0, y0], [x1, y1]) = cut(rect, w, h);
+    let mut out_dc = Vec::with_capacity(((x1 - x0) * (y1 - y0) * 4) as usize);
+    let mut out_lum = Vec::with_capacity(out_dc.capacity());
+    for y in y0..y1 {
+        for x in x0..x1 {
+            out_dc.extend(
+                dc.get_pixel(x, y)
+                    .0
+                    .map(|c| half::f16::from_f32(c).to_bits()),
+            );
+            out_lum.extend(lum.get_pixel(x, y).0);
+        }
+    }
+    Ok((x1 - x0, y1 - y0, out_dc, out_lum))
+}
+
+/// Fills the probe irradiance of every vertex without a lightmap uv from the map's light
+/// probe volumes (`default_ents.vents` and `lightmaps/probes/`, exported by Source2Viewer),
+/// sampled once at load: map geometry does not move. Without those files nothing changes.
+fn probe_light(meshes: &mut [Mesh], map_dir: &Path) -> Result<(), String> {
+    let Ok(text) = std::fs::read_to_string(map_dir.join("default_ents.vents")) else {
+        return Ok(());
+    };
+    let dir = map_dir.join("lightmaps/probes");
+    let slices = std::fs::read_dir(&dir).map_or(0, |d| d.count());
+    if slices == 0 || slices % 6 != 0 {
+        return Ok(());
+    }
+    let vols = crate::probes::volumes(&text);
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    for v in meshes
+        .iter()
+        .flat_map(|m| m.verts.chunks(STRIDE))
+        .filter(|v| v[16] < 0.0)
+    {
+        for k in 0..3 {
+            lo[k] = lo[k].min(v[k] as f64);
+            hi[k] = hi[k].max(v[k] as f64);
+        }
+    }
+    let near = crate::probes::touching(&vols, lo, hi);
+    let atlas = crate::probes::Atlas::load(&dir, &near, slices / 6)?;
+    for m in meshes.iter_mut() {
+        for v in m.verts.chunks_mut(STRIDE).filter(|v| v[16] < 0.0) {
+            let p = [v[0], v[1], v[2]].map(|x| x as f64);
+            let n = [v[3], v[4], v[5]].map(|x| x as f64);
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-9);
+            if let Some(c) = atlas.sample(&near, p, n.map(|x| x / len)) {
+                v[18..21].copy_from_slice(&c);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// RGBA8 mip chain of an image, its largest side at most MAX_TEX.
@@ -315,9 +424,13 @@ struct G {
     fog_range: vec4<f32>,   // start, end (inches)
     curve0: vec4<f32>,
     curve1: vec4<f32>,
+    lm: vec4<f32>,          // atlas uv of the lightmap cut's corner, 1 / its size (0: none)
 };
 struct M { base: vec4<f32>, emissive: vec4<f32>, p: vec4<f32> };
 @group(0) @binding(0) var<uniform> g: G;
+@group(0) @binding(2) var lm_dc: texture_2d<f32>;
+@group(0) @binding(3) var lm_dir: texture_2d<f32>;
+@group(0) @binding(4) var lm_s: sampler;
 @group(1) @binding(0) var<uniform> m: M;
 @group(1) @binding(1) var t_base: texture_2d<f32>;
 @group(1) @binding(2) var t_nrm: texture_2d<f32>;
@@ -332,12 +445,15 @@ struct VO {
     @location(2) t: vec4<f32>,
     @location(3) uv: vec2<f32>,
     @location(4) c: vec4<f32>,
+    @location(5) lm: vec2<f32>,
+    @location(6) probe: vec3<f32>,
 };
 @vertex fn vs(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) t: vec4<f32>,
-              @location(3) uv: vec2<f32>, @location(4) c: vec4<f32>) -> VO {
+              @location(3) uv: vec2<f32>, @location(4) c: vec4<f32>, @location(5) lm: vec2<f32>,
+              @location(6) probe: vec3<f32>) -> VO {
     var o: VO;
     o.pos = vec4<f32>(p, 1.0) * g.clip;
-    o.w = p; o.n = n; o.t = t; o.uv = uv; o.c = c;
+    o.w = p; o.n = n; o.t = t; o.uv = uv; o.c = c; o.lm = lm; o.probe = probe;
     return o;
 }
 
@@ -375,11 +491,33 @@ fn ggx(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32, f0: vec3<f32>) -> v
     let diffuse = base.rgb * (1.0 - metal);
     let f0 = mix(vec3<f32>(0.04), base.rgb, metal);
     let nl = max(dot(n, l), 0.0);
-    var col = (diffuse / PI + ggx(n, v, l, rough, f0)) * g.sun.rgb * nl;
-    // Sky from above, a darker bounce from below.
-    let amb = mix(g.sky.rgb * 0.25, g.sky.rgb, n.z * 0.5 + 0.5);
-    col += (diffuse + f0 * (1.0 - rough) * 0.5) * amb * ao;
+    var col: vec3<f32>;
+    if (i.lm.x >= 0.0 && g.lm.z > 0.0) {
+        // Source 2 SH2 lightmap (Source2Viewer lighting.slang, luminance mode, zonal term left
+        // out): DC irradiance plus an L1 band whose direction is the packed texture. The result
+        // already holds the diffuse 1/pi.
+        let uvc = (i.lm - g.lm.xy) * g.lm.zw;
+        let dc = textureSampleLevel(lm_dc, lm_s, uvc, 0.0).rgb;
+        let u = textureSampleLevel(lm_dir, lm_s, uvc, 0.0).rgb * 2.0 - 1.0;
+        let band = vec3<f32>(-u.z, -u.x, u.y) * sqrt(3.0);
+        let irr = max(dc * (0.886227 + 1.023328 * dot(band, n)) / PI, vec3<f32>(0.0));
+        col = (diffuse + f0 * (1.0 - rough) * 0.5) * irr * g.sun.w;
+    } else if (i.probe.x >= 0.0) {
+        // Baked probe irradiance (per vertex, from the map's light probe volumes).
+        col = (diffuse + f0 * (1.0 - rough) * 0.5) * i.probe * ao * g.sun.w;
+    } else {
+        // Outside every probe volume: sky from above, a darker bounce from below. The map's
+        // light_environment adds no live light (brightness 0), so there is no sun term.
+        let amb = mix(g.sky.rgb * 0.25, g.sky.rgb, n.z * 0.5 + 0.5);
+        col = (diffuse + f0 * (1.0 - rough) * 0.5) * amb * ao;
+    }
     col += emit;
+    if (g.fog.w > 0.5) {
+        // S2FM_DEBUG=paths: which baked light each surface uses.
+        var tint = vec3<f32>(1.0, 0.0, 0.0);
+        if (i.lm.x >= 0.0) { tint = vec3<f32>(0.0, 1.0, 0.0); } else if (i.probe.x >= 0.0) { tint = vec3<f32>(0.0, 0.3, 1.0); }
+        return vec4<f32>(base.rgb * tint, base.a);
+    }
     let d = length(g.eye.xyz - i.w);
     let fog = clamp((d - g.fog_range.x) / (g.fog_range.y - g.fog_range.x), 0.0, 1.0);
     col = mix(col, g.fog.rgb, fog);
@@ -511,6 +649,11 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
     let clock = Instant::now();
     let tm = timeline::timing(doc)?;
     let ch = Channels::new(doc);
+    let debug = if std::env::var("S2FM_DEBUG").is_ok_and(|v| v == "paths") {
+        1.0f32
+    } else {
+        0.0
+    };
     let (w, h) = (tm.width.max(16), tm.height.max(16));
     let files = gltf::files_for(assets, &tm.map);
     if files.is_empty() {
@@ -529,7 +672,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
     let look = look(&assets.join("deadlock/maps").join(name).join("lights.json"));
 
     let mut mats = Vec::new();
-    let meshes = files
+    let mut meshes = files
         .iter()
         .map(|f| load_file(f, &mut mats))
         .collect::<Result<Vec<_>, _>>()?;
@@ -540,6 +683,25 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
     paths.sort();
     paths.dedup();
     let images = decode_all(&paths);
+    // The atlas area this export's surfaces use, so the 8192^2 lightmap need not all be uploaded.
+    let mut rect = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for v in meshes.iter().flat_map(|m| m.verts.chunks(STRIDE)) {
+        if v[16] >= 0.0 {
+            rect = [
+                rect[0].min(v[16]),
+                rect[1].min(v[17]),
+                rect[2].max(v[16]),
+                rect[3].max(v[17]),
+            ];
+        }
+    }
+    let baked = if rect[0] <= rect[2] {
+        let dir = assets.join("deadlock/maps").join(name).join("lightmaps");
+        Some(lightmaps(&dir, rect)?)
+    } else {
+        None
+    };
+    probe_light(&mut meshes, &assets.join("deadlock/maps").join(name))?;
     let loaded = clock.elapsed();
 
     let gpu = gpu()?;
@@ -571,7 +733,17 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
     let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
     let glayout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
-        entries: &[uniform(0, vf)],
+        entries: &[
+            uniform(0, vf),
+            tex_entry(2, true),
+            tex_entry(3, true),
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
     });
     let tone_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
@@ -599,13 +771,73 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    // Lightmap cut (or 1x1 stand-ins): irradiance as half floats, direction as RGBA8.
+    let (lw, lh, ldc, ldir) = match &baked {
+        Some((w, h, dc, dir)) => (*w, *h, bytes(dc).to_vec(), dir.clone()),
+        None => (1, 1, vec![0; 8], vec![128; 4]),
+    };
+    let lm_tex = |format: wgpu::TextureFormat, data: &[u8]| {
+        d.create_texture_with_data(
+            &gpu.queue,
+            &wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: lw,
+                    height: lh,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            Default::default(),
+            data,
+        )
+        .create_view(&Default::default())
+    };
+    let lm_dc = lm_tex(wgpu::TextureFormat::Rgba16Float, &ldc);
+    let lm_dir = lm_tex(wgpu::TextureFormat::Rgba8Unorm, &ldir);
+    let lm_sampler = d.create_sampler(&wgpu::SamplerDescriptor {
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let lm_uniform = match &baked {
+        Some(_) => {
+            let ([x0, y0], _) = cut(rect, ATLAS as u32, ATLAS as u32);
+            [
+                x0 as f32 / ATLAS,
+                y0 as f32 / ATLAS,
+                ATLAS / lw as f32,
+                ATLAS / lh as f32,
+            ]
+        }
+        None => [0.0; 4],
+    };
     let gbind = d.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &glayout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: gbuf.as_entire_binding(),
-        }],
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: gbuf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&lm_dc),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&lm_dir),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(&lm_sampler),
+            },
+        ],
     });
     let sampler = d.create_sampler(&wgpu::SamplerDescriptor {
         address_mode_u: wgpu::AddressMode::Repeat,
@@ -692,7 +924,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         bind_group_layouts: &[Some(&glayout), Some(&mlayout)],
         immediate_size: 0,
     });
-    let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x2, 4 => Float32x4];
+    let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x2, 4 => Float32x4, 5 => Float32x2, 6 => Float32x3];
     // Pipelines by (alpha, two-sided).
     let pipeline = |alpha: Alpha, two_sided: bool| {
         d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -869,13 +1101,14 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 g.extend(look.sun_dir);
                 g.push(0.0);
                 g.extend(look.sun.map(|c| c * SUN));
-                g.push(0.0);
+                g.push(BAKED);
                 g.extend(look.sky.map(|c| c * SKY));
                 g.push(0.0);
                 g.extend(look.fog);
-                g.push(0.0);
+                g.push(debug);
                 g.extend([look.fog_range[0], look.fog_range[1], 0.0, 0.0]);
                 g.extend(look.curve);
+                g.extend(lm_uniform);
                 gpu.queue.write_buffer(&gbuf, 0, bytes(&g));
 
                 let mut enc = d.create_command_encoder(&Default::default());
@@ -1014,6 +1247,8 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
 /// shortcut: hand-tuned against SFM plates; step 4 replaces them with the baked lightmap.
 const SUN: f32 = 3.0;
 const SKY: f32 = 3.0;
+/// Lightmap irradiance scale (1 = as baked).
+const BAKED: f32 = 1.0;
 
 #[cfg(test)]
 mod tests {
