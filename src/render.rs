@@ -31,9 +31,10 @@ enum Alpha {
 struct Material {
     name: String,
     /// base colour, normal, ORM, emissive, world overlay image files, then environment_blend's
-    /// layer 2 and 3 colours (alpha: their tint masks) and reveal masks.
+    /// layer 2 and 3 colours (alpha: their tint masks) and reveal masks, then their
+    /// normal-roughness images (alpha: roughness, as Source2Viewer decodes them).
     /// Windows: layers 1, 3 and 2 (`<vmat>.layerN`) in base, ORM and emissive.
-    images: [Option<PathBuf>; 9],
+    images: [Option<PathBuf>; 11],
     /// base colour factor, emissive factor (w >= 0: the emissive image is a self-illum mask and w
     /// its albedo factor; -1: it is the colour), (metallic, roughness, alpha cutoff, unlit),
     /// window (1 = window, layer 2 on uv1, layer 3 on uv1, layer 3 vertex colour strength),
@@ -44,7 +45,7 @@ struct Material {
     /// rim mask [x], and environment_blend/layer's layer 1 roughness and metalness contrast and
     /// brightness (1, 0: as the texture), then the base image's average colour (linear; set when
     /// the images are decoded), the pivot of layer 1's contrast; then `Layers::rows`.
-    params: [[f32; 4]; 28],
+    params: [[f32; 4]; 30],
     alpha: Alpha,
     two_sided: bool,
 }
@@ -84,7 +85,7 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
     let [acsb, tint, ov] = layer.unwrap_or([[0.0; 4]; 3]);
     let (glow_mask, glow) = layer_glow(file, &m["extras"]["vmat"]).unzip();
     let ls = layers(file, &m["extras"]["vmat"]);
-    let mut params = [[0.0; 4]; 28];
+    let mut params = [[0.0; 4]; 30];
     params[12..].copy_from_slice(&ls.rows);
     params[..12].copy_from_slice(&[
         base,
@@ -156,6 +157,8 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
             ls.upper[0][1].clone(),
             ls.upper[1][0].clone(),
             ls.upper[1][1].clone(),
+            ls.upper[0][2].clone(),
+            ls.upper[1][2].clone(),
         ],
         params,
         alpha,
@@ -316,18 +319,18 @@ fn layer_albedo(file: &Path, vmat: &Json) -> Option<([[f32; 4]; 3], Option<PathB
 /// (1: the colour tint masked, 2: the vertex colour, 4: the world overlay, 8: inverted)],
 /// reveal [offset, softness, invert, on uv1], its average colour (set when decoded), its and
 /// its reveal's UV transforms, [tint mask contrast, brightness, vertex colour strength, world
-/// overlay strength].
+/// overlay strength], [roughness contrast, brightness].
 /// Row 3's w holds the layer's metalness.
-/// shortcut: the upper layers' normals, roughness and self-illum, and their border effects
+/// shortcut: the upper layers' normals and self-illum, and their border effects
 /// (g_bBorderEffectsN), are left out; add them if blended walls read wrong up close.
 struct Layers {
     base: Option<PathBuf>,
-    /// Layers 2 and 3: colour, reveal mask.
-    upper: [[Option<PathBuf>; 2]; 2],
+    /// Layers 2 and 3: colour, reveal mask, normal-roughness.
+    upper: [[Option<PathBuf>; 3]; 2],
     rows: [[f32; 4]; 2 + 2 * UPPER],
 }
 
-const UPPER: usize = 7;
+const UPPER: usize = 8;
 
 fn layers(file: &Path, vmat: &Json) -> Layers {
     // A UV transform (g_vScaleRotationTranslation: scale, degrees, offset) as the shader's
@@ -347,6 +350,7 @@ fn layers(file: &Path, vmat: &Json) -> Layers {
         uvt(""),
         uvt(""),
         [1.0, 0.0, 1.0, 1.0],
+        [1.0, 0.0, 0.0, 0.0],
     ];
     let mut rows = [[0.0; 4]; 2 + 2 * UPPER];
     rows[0] = [1.0, 0.0, 1.0, 0.0];
@@ -447,7 +451,18 @@ fn layers(file: &Path, vmat: &Json) -> Layers {
         r[4] = uvt(&k("g_vScaleRotationTranslation"));
         r[5] = uvt(&k("g_vRevealScaleRotationTranslation"));
         r[6] = misc(n);
-        l.upper[n as usize - 2] = [colour, tex(&k("g_tRevealMask"))];
+        // Roughness as layer 1's: saturate((x - 0.5 + brightness) * contrast + 0.5), x the
+        // normal-roughness image's blue (HemiOctIsoRoughness_RG_B), compiled default (1, 0).
+        let [rc, rb, _, _] = vec(
+            &k("g_vLayerRoughnessContrastBrightness"),
+            [1.0, 0.0, 0.0, 0.0],
+        );
+        r[7] = [rc, rb, 0.0, 0.0];
+        l.upper[n as usize - 2] = [
+            colour,
+            tex(&k("g_tRevealMask")),
+            tex(&k("g_tNormalRoughness")),
+        ];
     }
     l
 }
@@ -1020,6 +1035,8 @@ fn windows(mats: &mut [Material], dir: &Path) {
             None,
             None,
             None,
+            None,
+            None,
         ];
         m.params[1] = w.glow2;
         m.params[3] = [1.0, w.flags[0], w.flags[1], w.flags[2]];
@@ -1302,7 +1319,7 @@ struct M {
     layer: vec4<f32>, avg: vec4<f32>,
     // environment_blend (see `layers`): layer 1's tint mask and vertex colour, its UV transform,
     // then layers 2 and 3.
-    l1: vec4<f32>, uvt1: vec4<f32>, l2: array<vec4<f32>, 7>, l3: array<vec4<f32>, 7>,
+    l1: vec4<f32>, uvt1: vec4<f32>, l2: array<vec4<f32>, 8>, l3: array<vec4<f32>, 8>,
 };
 @group(0) @binding(0) var<uniform> g: G;
 // Glass's passes (pipeline constant): 0 not glass, 1 the scene behind times its transmission,
@@ -1322,6 +1339,8 @@ override GLASS: u32 = 0u;
 @group(1) @binding(8) var t_reveal2: texture_2d<f32>;
 @group(1) @binding(9) var t_l3: texture_2d<f32>;
 @group(1) @binding(10) var t_reveal3: texture_2d<f32>;
+@group(1) @binding(11) var t_nr2: texture_2d<f32>;
+@group(1) @binding(12) var t_nr3: texture_2d<f32>;
 
 struct VO {
     @builtin(position) pos: vec4<f32>,
@@ -1747,7 +1766,7 @@ fn uvx(uv: vec2<f32>, t: vec4<f32>) -> vec2<f32> {
 }
 // An upper layer of environment_blend (rows `r`, see `layers`): its colour after correction, tint,
 // vertex colour vc and world overlay factor ofac, and the reveal threshold its weight must pass.
-fn upper(tc: texture_2d<f32>, tr: texture_2d<f32>, r: array<vec4<f32>, 7>, uv: vec2<f32>,
+fn upper(tc: texture_2d<f32>, tr: texture_2d<f32>, r: array<vec4<f32>, 8>, uv: vec2<f32>,
          uv1: vec2<f32>, vc: vec3<f32>, ofac: vec3<f32>) -> vec4<f32> {
     let ts = textureSample(tc, s, uvx(uv, r[4]));
     let rv = textureSample(tr, s, uvx(select(uv, uv1, r[2].w > 0.5), r[5])).r;
@@ -1851,6 +1870,11 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     let w2 = select(0.0, reveal(i.c.a, u2.w, m.l2[2].y), m.l2[0].w > 0.5);
     let w3 = select(0.0, reveal(i.blend, u3.w, m.l3[2].y), m.l3[0].w > 0.5);
     c1 = mix(mix(c1, u2.rgb, w2), u3.rgb, w3);
+    // Their roughness, on the colour's UV, blended into the G-buffer's like the colour.
+    let rn2 = textureSample(t_nr2, s, uvx(i.uv, m.l2[4])).a;
+    let rn3 = textureSample(t_nr3, s, uvx(i.uv, m.l3[4])).a;
+    let rough2 = saturate((rn2 - 0.5 + m.l2[7].y) * m.l2[7].x + 0.5);
+    let rough3 = saturate((rn3 - 0.5 + m.l3[7].y) * m.l3[7].x + 0.5);
     // The vertex alpha is opacity, except where it carries environment_blend's layer weight,
     // and the base alpha where it holds the tint mask.
     let opaque = (tbits & 72u) != 0u;
@@ -1885,7 +1909,8 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     let orm = select(os, vec4<f32>(1.0, 1.0, 0.0, 1.0), win);
     let ao = orm.r;
     // environment_blend's layer contrast/brightness: saturate((x - 0.5 + b) * c + 0.5).
-    let rough = clamp(select((orm.g * m.p.y - 0.5 + m.layer.y) * m.layer.x + 0.5, i.uv1.x, simple), 0.04, 1.0);
+    let rough1 = saturate(select((orm.g * m.p.y - 0.5 + m.layer.y) * m.layer.x + 0.5, i.uv1.x, simple));
+    let rough = clamp(mix(mix(rough1, rough2, w2), rough3, w3), 0.04, 1.0);
     // Metalness blends across environment_blend's layers like the colour (the G-buffer's
     // mix(metal1, metal2, w)); upper layers' in row 3's w.
     let metal1 = saturate(select((orm.b * m.p.x - 0.5 + m.layer.w) * m.layer.z + 0.5, i.uv1.y, simple));
@@ -1965,15 +1990,15 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         let rn = normalize(mix(n, reflect(-v, n), k * (sqrt(k) + rough * rough)));
         // The env cubemaps, mixed with the lightmap toward the reflection by
         // mix(saturate((rough - lo) / (hi - lo)), 0, metal), (lo, hi) r_environment_map_roughness_range,
-        // (0.001, 0.001) in the installed gameinfo.gi (the Grimoire performance mod; client.dll's
-        // default is (0.2, 0.3), which leaves the SFM plates' asphalt 0.6 stops darker than
-        // this), hi nudged just above lo (client.dll): every roughness (>= 0.05 here) takes the
-        // lightmap, so only metalness brings in the cubes.
+        // client.dll's default (0.2, 0.3): glossy surfaces take the cubes. (The installed
+        // gameinfo.gi's Grimoire performance mod sets (0.001, 0.001), but SFM does not honour it:
+        // with it the plates' asphalt reads 0.3-0.6 stops too bright, as SFM's SSAO and bloom,
+        // which the mod turns off, show.)
         let sl = lm_eval(dc, u, rn);
         let lum = vec3<f32>(0.2125, 0.7154, 0.0721);
         let rr = max(rough, 0.05);
         let ev = env_spec(i.w, n, rn, rr);
-        let km = 1.0 - metal;
+        let km = mix(saturate((rough - 0.2) / 0.1), 0.0, metal);
         // shortcut: what no env map covers takes the lightmap here; the game fills it with the
         // view's ambient SH (PerViewLightingConstantBufferGpu m1, m2), not read yet.
         let sc = mix(ev.c + sl * (1.0 - ev.acc), sl, km);
@@ -2760,6 +2785,8 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             tex_entry(8, true),
             tex_entry(9, true),
             tex_entry(10, true),
+            tex_entry(11, true),
+            tex_entry(12, true),
             wgpu::BindGroupLayoutEntry {
                 binding: 5,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3101,6 +3128,8 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         [128, 128, 128, 255],
         [255, 255, 255, 255],
         [128, 128, 128, 255],
+        [128, 128, 255, 128],
+        [128, 128, 255, 128],
     ];
     let mut binds = Vec::new();
     for (mi, m) in mats.iter().enumerate() {
@@ -3201,6 +3230,14 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 wgpu::BindGroupEntry {
                     binding: 10,
                     resource: wgpu::BindingResource::TextureView(view(8)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::TextureView(view(9)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(view(10)),
                 },
             ],
         }));
@@ -4315,7 +4352,7 @@ mod tests {
         });
         let l = layers(&dir.join("map/x.gltf"), &vmat);
         assert_eq!(l.base, Some(tex.join("c1.png")));
-        assert_eq!(l.upper[0], [Some(tex.join("c2.png")), None]);
+        assert_eq!(l.upper[0], [Some(tex.join("c2.png")), None, None]);
         assert_eq!(l.upper[1][1], Some(tex.join("r3.png")));
         // [s sin r, s cos r, offset / s]
         let t = l.rows[1];
