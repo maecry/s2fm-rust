@@ -38,8 +38,10 @@ struct Material {
     /// then for environment_blend/layer, layer 1's albedo: contrast, saturation, brightness
     /// (w = 1: on), colour tint (linear), world overlay (brightness contrast, darkness contrast,
     /// 1 / tiling, strength), hero (NPR) lighting: [1 = on, transmissive colour (linear)], and its
-    /// rim mask [x].
-    params: [[f32; 4]; 10],
+    /// rim mask [x], and environment_blend/layer's layer 1 roughness and metalness contrast and
+    /// brightness (1, 0: as the texture), then the base image's average colour (linear; set when
+    /// the images are decoded), the pivot of layer 1's contrast.
+    params: [[f32; 4]; 12],
     alpha: Alpha,
     two_sided: bool,
 }
@@ -121,6 +123,14 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
             ov,
             npr(&m["extras"]["vmat"]),
             [rim_mask(&m["extras"]["vmat"]), 0.0, 0.0, 0.0],
+            {
+                let v = &m["extras"]["vmat"]["VectorParams"];
+                let cb = |k: &str| [f(&v[k], 0, 1.0), f(&v[k], 1, 0.0)];
+                let [rc, rb] = cb("g_vLayerRoughnessContrastBrightness1");
+                let [mc, mb] = cb("g_vLayerMetalnessContrastBrightness1");
+                [rc, rb, mc, mb]
+            },
+            [0.5, 0.5, 0.5, 0.0],
         ],
         alpha,
         two_sided: m["doubleSided"].as_bool().unwrap_or(false),
@@ -647,6 +657,42 @@ fn is_bc(mips: &Mips) -> bool {
     mips[0].2.len() == (mips[0].0 * mips[0].1) as usize
 }
 
+/// The average colour of an image (linear): its 1x1 mip, which in a BC3 chain is the first
+/// texel of one block (colour endpoints at bytes 8 and 10, its 2-bit index at byte 12).
+fn average(mips: &Mips) -> [f32; 3] {
+    let (_, _, d) = &mips[mips.len() - 1];
+    let srgb = if is_bc(mips) {
+        let c = |o: usize| {
+            let v = u16::from_le_bytes([d[o], d[o + 1]]) as u32;
+            [
+                (v >> 11) * 255 / 31,
+                ((v >> 5) & 63) * 255 / 63,
+                (v & 31) * 255 / 31,
+            ]
+        };
+        let (c0, c1) = (c(8), c(10));
+        let opaque = u16::from_le_bytes([d[8], d[9]]) > u16::from_le_bytes([d[10], d[11]]);
+        let mix = |a: u32, b: u32, x: u32, y: u32| (a * x + b * y) / (x + y);
+        std::array::from_fn(|k| match (d[12] & 3, opaque) {
+            (0, _) => c0[k],
+            (1, _) => c1[k],
+            (2, true) => mix(c0[k], c1[k], 2, 1),
+            (2, false) => mix(c0[k], c1[k], 1, 1),
+            (_, true) => mix(c0[k], c1[k], 1, 2),
+            _ => 0,
+        } as f32 / 255.0)
+    } else {
+        [d[0], d[1], d[2]].map(|x| x as f32 / 255.0)
+    };
+    srgb.map(|c| {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    })
+}
+
 /// BC3 (DXT5) blocks of an RGBA8 image.
 fn bc3(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
     let f = texpresso::Format::Bc3;
@@ -858,6 +904,7 @@ struct G {
 struct M {
     base: vec4<f32>, emissive: vec4<f32>, p: vec4<f32>, win: vec4<f32>, glow3: vec4<f32>,
     acsb: vec4<f32>, tint: vec4<f32>, overlay: vec4<f32>, npr: vec4<f32>, rim: vec4<f32>,
+    layer: vec4<f32>, avg: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: G;
 @group(0) @binding(2) var lm_dc: texture_2d<f32>;
@@ -1139,6 +1186,37 @@ fn npr_light(albedo: vec3<f32>, metal: f32, rough: f32, n: vec3<f32>, v: vec3<f3
 }
 
 const PI = 3.14159265;
+// Source 2 SH2 lightmap irradiance toward n (Source2Viewer lighting.slang, luminance mode; as
+// deferred_lighting.vfx): DC, an L1 band along the packed direction, a zonal term along it. The
+// result holds the diffuse 1/pi.
+fn lm_eval(dc: vec3<f32>, u: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let band = vec3<f32>(-u.z, -u.x, u.y) * sqrt(3.0);
+    let r = length(band);
+    let ca = dot(band / max(r, 1e-5), n);
+    let zonal = dc * r * (0.08 + 0.6 * r) * 0.25 * sqrt(5.0 / (16.0 * PI)) * (3.0 * ca * ca - 1.0);
+    return max(dc * (0.886227 + 1.023328 * dot(band, n)) / PI + zonal, vec3<f32>(0.0));
+}
+// A map surface's baked light, as deferred_lighting.vfx: diffuse irradiance less the energy the
+// environment specular takes (its BRDF and multi-scatter), through multi-bounce screen AO; the
+// specular irradiance scaled to the diffuse's brightness, with specular occlusion.
+// shortcut: Karis' analytic fit stands in for g_tBRDFLookup, and the specular-to-diffuse
+// brightness ratio is capped at 1 (the game's cap, max(rough * a + b, 1), is a per-view constant).
+fn env_light(albedo: vec3<f32>, metal: f32, f0: vec3<f32>, nv0: f32, rough: f32,
+             irr: vec3<f32>, sirr: vec3<f32>, ssao: f32) -> vec3<f32> {
+    let nv = saturate(nv0);
+    let r = rough * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    let fe = f0 * ab.x + ab.y;
+    let e1 = 1.0 - (ab.x + ab.y);
+    let t = f0 + (1.0 - f0) / 21.0;
+    let ms = fe * t / (1.0 - t * e1) * e1;
+    let diff = irr * (1.0 - (fe + ms)) * multi_bounce(albedo, ssao) * albedo * (1.0 - metal);
+    let lum = vec3<f32>(0.2125, 0.7154, 0.0721);
+    let ratio = min(dot(irr, lum) / max(dot(sirr, lum), 1e-5), 1.0);
+    let occ = saturate((pow(nv + ssao, rough * rough) - 1.0) + ssao);
+    return diff + (fe * sirr * ratio + ms * irr) * occ;
+}
 fn ggx(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32, f0: vec3<f32>) -> vec3<f32> {
     let h = normalize(v + l);
     let a = max(rough * rough, 0.002);
@@ -1157,7 +1235,9 @@ fn ggx(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32, f0: vec3<f32>) -> v
 // brighten/darken through its contrast curves.
 fn layer_albedo(c0: vec3<f32>, w: vec3<f32>, n0: vec3<f32>) -> vec3<f32> {
     if (m.acsb.w < 0.5) { return c0; }
-    var c = max((c0 - 0.5) * m.acsb.x + 0.5, vec3<f32>(0.0));
+    // MatrixColorCorrect2: contrast about the texture's average colour, then saturation about
+    // its luminance, then brightness.
+    var c = max((c0 - m.avg.rgb) * m.acsb.x + m.avg.rgb, vec3<f32>(0.0));
     let l = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
     c = (l + (c - l) * m.acsb.y) * m.acsb.z;
     c = mix(c, c * m.tint.rgb, m.tint.w);
@@ -1204,8 +1284,9 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     let os = textureSample(t_orm, s, select(i.uv, i.uv1, m.win.z > 0.5));
     let orm = select(os, vec4<f32>(1.0, 1.0, 0.0, 1.0), win);
     let ao = orm.r;
-    let rough = clamp(orm.g * m.p.y, 0.04, 1.0);
-    let metal = clamp(orm.b * m.p.x, 0.0, 1.0);
+    // environment_blend's layer contrast/brightness: saturate((x - 0.5 + b) * c + 0.5).
+    let rough = clamp((orm.g * m.p.y - 0.5 + m.layer.y) * m.layer.x + 0.5, 0.04, 1.0);
+    let metal = saturate((orm.b * m.p.x - 0.5 + m.layer.w) * m.layer.z + 0.5);
     var nn = normalize(i.n);
     if (!front && i.hull < 0.5) { nn = -nn; }
     let tt = normalize(i.t.xyz - nn * dot(nn, i.t.xyz));
@@ -1218,7 +1299,7 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     // and glow on top (environment_parallax_layered.vfx).
     let wa = mix(mix(os.rgb, es.rgb, es.a), base.rgb, tb.a);
     let diffuse = select(base.rgb, wa, win) * (1.0 - metal);
-    let f0 = mix(vec3<f32>(0.04), base.rgb, metal);
+    let f0 = mix(vec3<f32>(0.04), base.rgb, metal) * saturate(max(base.r, max(base.g, base.b)) * 25.0);
     let nl = max(dot(n, l), 0.0);
     // The screen AO, on the surface the depth pre-pass drew (not see-through ones in front).
     var ssao = 1.0;
@@ -1236,9 +1317,6 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     }
     // S2FM_DEBUG=ao: the screen AO.
     if (g.fog.w > 3.5) { return vec4<f32>(vec3<f32>(ssao), 1.0); }
-    // Indirect diffuse and specular occlusion of map surfaces (deferred_lighting.vfx).
-    let mb_env = multi_bounce(diffuse, ssao);
-    let spec_env = saturate((pow(saturate(dot(n, v)) + ssao, rough * rough) - 1.0) + ssao);
     var col: vec3<f32>;
     if (m.npr.x > 0.5 && i.actor >= 0.0 && cubes[u32(i.actor) * 6u].x >= 0.0) {
         // The rim's depth test (pbr.vfx): the scene 0.5 units out along the normal (tilted up)
@@ -1263,17 +1341,17 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         let uvc = (i.lm - g.lm.xy) * g.lm.zw;
         let dc = textureSampleLevel(lm_dc, lm_s, uvc, 0.0).rgb;
         let u = textureSampleLevel(lm_dir, lm_s, uvc, 0.0).rgb * 2.0 - 1.0;
-        let band = vec3<f32>(-u.z, -u.x, u.y) * sqrt(3.0);
-        let r = length(band);
-        let ca = dot(band / max(r, 1e-5), n);
-        let zonal = dc * r * (0.08 + 0.6 * r) * 0.25 * sqrt(5.0 / (16.0 * PI)) * (3.0 * ca * ca - 1.0);
-        let irr = max(dc * (0.886227 + 1.023328 * dot(band, n)) / PI + zonal, vec3<f32>(0.0));
-        col = (diffuse * mb_env + f0 * (1.0 - rough) * 0.5 * spec_env) * irr * g.sun.w;
+        let irr = lm_eval(dc, u, n);
+        // Specular: the same lightmap toward the reflection, bent to the normal as roughness grows.
+        let k = saturate(1.0 - rough * rough);
+        let rn = normalize(mix(n, reflect(-v, n), k * (sqrt(k) + rough * rough)));
+        col = env_light(select(base.rgb, wa, win), metal, f0, dot(n, v), rough, irr, lm_eval(dc, u, rn), ssao) * g.sun.w;
         // S2FM_DEBUG=irr: the lightmap irradiance on white.
         if (g.fog.w > 2.5 && g.fog.w < 3.5) { return vec4<f32>(irr * g.sun.w, 1.0); }
     } else if (i.probe.x >= 0.0) {
         // Baked probe irradiance (per vertex, from the map's light probe volumes).
-        col = (diffuse * mb_env + f0 * (1.0 - rough) * 0.5 * spec_env) * i.probe * ao * g.sun.w;
+        let irr = i.probe * ao;
+        col = env_light(select(base.rgb, wa, win), metal, f0, dot(n, v), rough, irr, irr, ssao) * g.sun.w;
     } else {
         // Outside every probe volume: sky from above, a darker bounce from below. The map's
         // light_environment adds no live light (brightness 0), so there is no sun term.
@@ -2170,6 +2248,14 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         }
         let mut params = m.params;
         params[9][1] = mi as f32;
+        if let Some(mips) = m.images[0]
+            .as_ref()
+            .and_then(|p| images.get(p))
+            .and_then(Option::as_ref)
+        {
+            let [r, g, b] = average(mips);
+            params[11] = [r, g, b, 0.0];
+        }
         params[2][2] = if m.alpha == Alpha::Mask {
             params[2][2]
         } else {
@@ -2999,7 +3085,7 @@ const BAKED: f32 = 1.0;
 
 #[cfg(test)]
 mod tests {
-    use super::{PACKED, STRIDE, bc3, is_bc, pack};
+    use super::{PACKED, STRIDE, average, bc3, is_bc, pack};
     #[test]
     fn the_shader_validates() {
         let m = wgpu::naga::front::wgsl::parse_str(&super::SHADER.replace("BLOOM_STRENGTH", "0.5"))
@@ -3067,6 +3153,17 @@ mod tests {
         let mips = vec![(4, 4, bc3(&[200; 64], 4, 4)), (2, 2, bc3(&[200; 16], 2, 2))];
         assert!(is_bc(&mips));
         assert!(!is_bc(&vec![(4, 4, vec![0; 64])]));
+    }
+
+    #[test]
+    fn the_average_colour_is_the_last_mip_bc3_or_not() {
+        let grey = vec![(1, 1, vec![188, 188, 188, 255])];
+        assert!((average(&grey)[0] - 0.5).abs() < 0.01);
+        let img: Vec<u8> = [188u8, 188, 188, 255].repeat(16);
+        let bc = vec![(4, 4, bc3(&img, 4, 4)), (1, 1, bc3(&img, 4, 4))];
+        assert!(is_bc(&bc));
+        let a = average(&bc);
+        assert!(a.iter().all(|c| (c - 0.5).abs() < 0.02), "{a:?}");
     }
 
     #[test]
