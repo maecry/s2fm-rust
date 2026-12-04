@@ -52,6 +52,8 @@ pub struct Window {
     /// Layer 2 vertex colour strength (per-window light on/off in merged meshes).
     pub vcol2: f32,
     pub parallax: [f32; 4],
+    /// The bloom amount (g_flOverrideBloomAmount1 with F_OVERRIDE_BLOOM_AMOUNT, else 0).
+    pub bloom: f32,
 }
 
 fn floats(v: Option<&String>) -> Vec<f32> {
@@ -93,6 +95,11 @@ pub fn window(kv: &HashMap<String, String>) -> Option<Window> {
             f("g_flParallaxViewAngleLimit2", 0.5),
             f("g_flParallaxViewAngleLimit3", 0.5),
         ],
+        bloom: if f("F_OVERRIDE_BLOOM_AMOUNT", 0.0) == 1.0 {
+            f("g_flOverrideBloomAmount1", 0.0)
+        } else {
+            0.0
+        },
     })
 }
 

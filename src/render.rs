@@ -699,8 +699,8 @@ fn load_file(
 /// F_OVERRIDE_BLOOM_AMOUNT, writes saturate(g_flOverrideBloomAmount1 * self-illum mask * 0.05)
 /// (the mask taken in the shader), which bloom_downsample reads; 0 without, -1 for blended
 /// materials, whose alpha stays their opacity.
-/// shortcut: pbr only; environment_parallax_layered (windows) and environment_blend write it
-/// too, through their glow and layer masks (decompiled beside the export), not drawn yet.
+/// Windows take theirs in `windows`.
+/// shortcut: environment_blend writes it too, mixed by its layer weights; not drawn yet.
 fn bloom_amount(vmat: &Json, alpha: Alpha) -> f32 {
     if alpha == Alpha::Blend {
         return -1.0;
@@ -976,6 +976,7 @@ fn windows(mats: &mut [Material], dir: &Path) {
         m.params[4] = w.glow3;
         m.params[6] = w.parallax;
         m.params[9][3] = w.vcol2;
+        m.params[11][3] = w.bloom;
         m.alpha = Alpha::Opaque;
     }
 }
@@ -1870,10 +1871,11 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         if (i.lm.x >= 0.0) { tint = vec3<f32>(0.0, 1.0, 0.0); } else if (i.probe.x >= 0.0) { tint = vec3<f32>(0.0, 0.3, 1.0); }
         return vec4<f32>(base.rgb * tint, base.a);
     }
-    // Opaque surfaces put their bloom amount in the alpha (the G-buffer's target 2 y): pbr's
-    // saturate(amount * self-illum mask * 0.05), the mask 1 without self-illum.
+    // Opaque surfaces put their bloom amount in the alpha (the G-buffer's target 2 y):
+    // saturate(amount * mask * 0.05), the mask pbr's self-illum mask (1 without self-illum), a
+    // window's glow E.
     if (m.avg.w < 0.0) { return vec4<f32>(col, base.a); }
-    let bmask = select(1.0, es.r, m.emissive.w >= 0.0);
+    let bmask = select(select(1.0, es.r, m.emissive.w >= 0.0), mix((1.0 - m1) * e2, e3, k12), win);
     return vec4<f32>(col, saturate(m.avg.w * bmask * 0.05));
 }
 
