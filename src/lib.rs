@@ -1,4 +1,6 @@
 //! s2fm: read and write Source 2 Filmmaker sessions, bake glTF clips, build shots, render them.
+#[cfg(feature = "render")]
+pub mod actors;
 pub mod bake;
 pub mod dmx;
 pub mod gltf;

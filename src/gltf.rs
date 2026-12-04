@@ -122,14 +122,37 @@ pub struct Gltf {
 }
 
 impl Gltf {
-    /// A `.gltf` without its buffers: `fetch` the accessors you need.
+    /// A `.gltf` without its buffers (`fetch` the accessors you need), or a `.glb` with its
+    /// binary chunk as buffer 0.
     pub fn open(path: &Path) -> Result<Gltf, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let json: Json =
-            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bad = |e: String| format!("{}: {e}", path.display());
+        let (json, buffers) = if data.starts_with(b"glTF") {
+            let u32_at = |o: usize| {
+                data.get(o..o + 4)
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+                    .ok_or_else(|| bad("truncated glb".into()))
+            };
+            let n = u32_at(12)?;
+            let json = serde_json::from_slice(data.get(20..20 + n).ok_or("truncated glb")?)
+                .map_err(|e| bad(e.to_string()))?;
+            let bin = match data.get(20 + n..) {
+                Some(rest) if rest.len() >= 8 => {
+                    let len = u32_at(20 + n)?;
+                    vec![rest.get(8..8 + len).ok_or("truncated glb")?.to_vec()]
+                }
+                _ => Vec::new(),
+            };
+            (json, bin)
+        } else {
+            (
+                serde_json::from_slice(&data).map_err(|e| bad(e.to_string()))?,
+                Vec::new(),
+            )
+        };
         Ok(Gltf {
             json,
-            buffers: Vec::new(),
+            buffers,
             path: path.to_path_buf(),
             views: Default::default(),
         })
@@ -159,6 +182,8 @@ impl Gltf {
             .filter_map(|a| j["accessors"][a]["bufferView"].as_u64())
             .map(|v| v as usize)
             .filter(|v| !self.views.contains_key(v))
+            // A glb's buffer is already in memory.
+            .filter(|&v| n(&j["bufferViews"][v], "buffer") >= self.buffers.len())
             .map(|v| {
                 let bv = &j["bufferViews"][v];
                 (n(bv, "buffer"), n(bv, "byteOffset"), n(bv, "byteLength"), v)
@@ -196,6 +221,7 @@ impl Gltf {
             "VEC2" => 2,
             "VEC3" => 3,
             "VEC4" => 4,
+            "MAT4" => 16,
             _ => return None,
         };
         let ct = a["componentType"].as_u64()?;

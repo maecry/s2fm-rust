@@ -167,6 +167,8 @@ struct Mesh {
     indices: Vec<u32>,
     /// (material, first index, count, centre, most pixels across it is in any frame)
     draws: Vec<(usize, u32, u32, [f32; 3], f32)>,
+    /// Skinned files: per vertex its 4 joints (skin order) and their weights.
+    skin: Vec<f32>,
 }
 
 /// glTF meters (y, z, x) -> Source inches (x, y, z): a rotation, so winding and tangent
@@ -276,6 +278,7 @@ fn load_file(
                 attr("TEXCOORD_0"),
                 attr("COLOR_0"),
             );
+            let joints = attr("JOINTS_0").zip(attr("WEIGHTS_0"));
             // Source2Viewer names the lightmap UV like any other 2D TEXCOORD_n (n >= 1, draw-call
             // order). shortcut: guessed as the last of TEXCOORD_1/2 that stays inside the atlas;
             // read the material's vertex shader inputs if surfaces come out lit wrongly.
@@ -358,6 +361,10 @@ fn load_file(
                         Some((u, 2)) => [u[v * 2] as f32, u[v * 2 + 1] as f32],
                         _ => [0.0, 0.0],
                     });
+                    if let Some((j, wt)) = joints.as_ref() {
+                        mesh.skin.extend((0..4).map(|k| j.0[v * 4 + k] as f32));
+                        mesh.skin.extend((0..4).map(|k| wt.0[v * 4 + k] as f32));
+                    }
                 }
                 mesh.indices.push(remap[v]);
             }
@@ -425,14 +432,21 @@ fn lightmaps(dir: &Path, rect: [f32; 4]) -> Result<(u32, u32, Vec<u16>, Vec<u8>)
 /// Fills the probe irradiance of every vertex without a lightmap uv from the map's light
 /// probe volumes (`default_ents.vents` and `lightmaps/probes/`, exported by Source2Viewer),
 /// sampled once at load: map geometry does not move. Without those files nothing changes.
-fn probe_light(meshes: &mut [Mesh], map_dir: &Path) -> Result<(), String> {
+/// Also returns the probe light at each of `points` as an ambient cube (+x, +y, +z, -x, -y,
+/// -z irradiance; -1 outside every volume).
+fn probe_light(
+    meshes: &mut [Mesh],
+    map_dir: &Path,
+    points: &[[f64; 3]],
+) -> Result<Vec<[[f32; 4]; 6]>, String> {
+    let none = vec![[[-1.0, 0.0, 0.0, 0.0]; 6]; points.len()];
     let Ok(text) = std::fs::read_to_string(map_dir.join("default_ents.vents")) else {
-        return Ok(());
+        return Ok(none);
     };
     let dir = map_dir.join("lightmaps/probes");
     let slices = std::fs::read_dir(&dir).map_or(0, |d| d.count());
     if slices == 0 || !slices.is_multiple_of(6) {
-        return Ok(());
+        return Ok(none);
     }
     let vols = crate::probes::volumes(&text);
     let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
@@ -440,15 +454,17 @@ fn probe_light(meshes: &mut [Mesh], map_dir: &Path) -> Result<(), String> {
         .iter()
         .flat_map(|m| m.verts.chunks(STRIDE))
         .filter(|v| v[16] < 0.0)
+        .map(|v| [v[0], v[1], v[2]].map(|x| x as f64))
+        .chain(points.iter().copied())
     {
         for k in 0..3 {
-            lo[k] = lo[k].min(v[k] as f64);
-            hi[k] = hi[k].max(v[k] as f64);
+            lo[k] = lo[k].min(v[k]);
+            hi[k] = hi[k].max(v[k]);
         }
     }
     let near = crate::probes::touching(&vols, lo, hi);
     let atlas = crate::probes::Atlas::load(&dir, &near, slices / 6)?;
-    for m in meshes.iter_mut() {
+    for m in meshes.iter_mut().filter(|m| m.skin.is_empty()) {
         for v in m.verts.chunks_mut(STRIDE).filter(|v| v[16] < 0.0) {
             let p = [v[0], v[1], v[2]].map(|x| x as f64);
             let n = [v[3], v[4], v[5]].map(|x| x as f64);
@@ -458,7 +474,22 @@ fn probe_light(meshes: &mut [Mesh], map_dir: &Path) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    let axis = |k: usize| {
+        let mut n = [0.0; 3];
+        n[k % 3] = if k < 3 { 1.0 } else { -1.0 };
+        n
+    };
+    Ok(points
+        .iter()
+        .zip(none)
+        .map(|(&p, none)| {
+            let faces: Option<Vec<[f32; 3]>> =
+                (0..6).map(|k| atlas.sample(&near, p, axis(k))).collect();
+            faces.map_or(none, |f| {
+                std::array::from_fn(|k| [f[k][0], f[k][1], f[k][2], 0.0])
+            })
+        })
+        .collect())
 }
 
 /// Window light per unit of vmat emissive level. shortcut: calibrated by eye against SFM frames
@@ -711,13 +742,39 @@ struct VO {
     @location(6) probe: vec3<f32>,
     @location(7) uv1: vec2<f32>,
 };
-@vertex fn vs(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) t: vec4<f32>,
-              @location(3) uv: vec2<f32>, @location(4) c: vec4<f32>, @location(5) lm: vec2<f32>,
-              @location(6) probe: vec3<f32>, @location(7) uv1: vec2<f32>) -> VO {
+@group(0) @binding(7) var<storage, read> joints: array<mat4x4<f32>>;
+@group(0) @binding(8) var<storage, read> cubes: array<vec4<f32>>;
+fn vertex(p: vec3<f32>, n: vec3<f32>, t: vec4<f32>, uv: vec2<f32>, c: vec4<f32>, lm: vec2<f32>,
+          probe: vec3<f32>, uv1: vec2<f32>) -> VO {
     var o: VO;
     o.pos = vec4<f32>(p, 1.0) * g.clip;
     o.w = p; o.n = n; o.t = t; o.uv = uv; o.c = c; o.lm = lm; o.probe = probe; o.uv1 = uv1;
     return o;
+}
+@vertex fn vs(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) t: vec4<f32>,
+              @location(3) uv: vec2<f32>, @location(4) c: vec4<f32>, @location(5) lm: vec2<f32>,
+              @location(6) probe: vec3<f32>, @location(7) uv1: vec2<f32>) -> VO {
+    return vertex(p, n, t, uv, c, lm, probe, uv1);
+}
+// Animated models: the rest pose skinned by the joint matrices, lit by the actor's ambient cube
+// (probe.x = actor), weighted by the squared normal like the static props' probe light.
+@vertex fn vs_skin(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) t: vec4<f32>,
+              @location(3) uv: vec2<f32>, @location(4) c: vec4<f32>, @location(5) lm: vec2<f32>,
+              @location(6) probe: vec3<f32>, @location(7) uv1: vec2<f32>,
+              @location(8) j: vec4<f32>, @location(9) wt: vec4<f32>) -> VO {
+    let ws = wt / max(wt.x + wt.y + wt.z + wt.w, 1e-6);
+    var k = mat4x4<f32>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+    for (var i = 0; i < 4; i++) { k += joints[u32(j[i])] * ws[i]; }
+    let wp = (k * vec4<f32>(p, 1.0)).xyz;
+    let wn = normalize((k * vec4<f32>(n, 0.0)).xyz);
+    let a = u32(probe.x) * 6u;
+    var irr = vec3<f32>(-1.0, 0.0, 0.0);
+    if (cubes[a].x >= 0.0) {
+        let s = select(vec3<u32>(3u), vec3<u32>(0u), wn >= vec3<f32>(0.0));
+        let q = wn * wn;
+        irr = cubes[a + 0u + s.x].rgb * q.x + cubes[a + 1u + s.y].rgb * q.y + cubes[a + 2u + s.z].rgb * q.z;
+    }
+    return vertex(wp, wn, vec4<f32>((k * vec4<f32>(t.xyz, 0.0)).xyz, t.w), uv, c, lm, irr, uv1);
 }
 
 const PI = 3.14159265;
@@ -1091,6 +1148,30 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         .map(|f| load_file(f, &mut mats, &keep))
         .collect::<Result<Vec<_>, _>>()?;
     windows(&mut mats, &assets.join("deadlock/maps").join(name));
+    // Skinned props in the map export are drawn in their rest pose.
+    meshes.iter_mut().for_each(|m| m.skin.clear());
+    let map_meshes = meshes.len();
+    // Animated models, skinned in the vertex shader: each vertex keeps its actor in the probe
+    // slot and its joints offset into one array of every actor's joints.
+    let (actors, notes) = crate::actors::find(doc, assets);
+    let mut joint_count = 0;
+    for (a, act) in actors.iter().enumerate() {
+        let show =
+            |n: &str, _: [f32; 3], _: [f32; 3]| act.visible.contains(n).then_some(MAX_TEX as f32);
+        let mut m = load_file(&act.glb, &mut mats, &show)?;
+        if m.skin.len() / 8 != m.verts.len() / STRIDE {
+            return Err(format!("{}: a mesh without a skin", act.glb.display()));
+        }
+        for v in m.verts.chunks_mut(STRIDE) {
+            // No lightmap: a second UV set in 0..1 is not one.
+            v[16..19].copy_from_slice(&[-1.0, -1.0, a as f32]);
+        }
+        for sk in m.skin.chunks_mut(8) {
+            sk[..4].iter_mut().for_each(|j| *j += joint_count as f32);
+        }
+        joint_count += act.joint_count();
+        meshes.push(m);
+    }
     // Each image no larger than the most screen its surfaces ever cover (between 256 and
     // MAX_TEX), so far-off materials do not fill GPU memory.
     let mut caps: HashMap<PathBuf, u32> = HashMap::new();
@@ -1123,7 +1204,22 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
     } else {
         None
     };
-    probe_light(&mut meshes, &assets.join("deadlock/maps").join(name))?;
+    // Each actor's probe light, every frame, a little above its feet.
+    let chr = &ch;
+    let points: Vec<[f64; 3]> = (0..tm.count)
+        .flat_map(|k| {
+            let t = tm.start + k as f64 / tm.fps;
+            actors.iter().map(move |a| {
+                let o = a.origin(doc, chr, t);
+                [o[0], o[1], o[2] + 40.0]
+            })
+        })
+        .collect();
+    let cubes = probe_light(
+        &mut meshes[..map_meshes],
+        &assets.join("deadlock/maps").join(name),
+        &points,
+    )?;
     let loaded = clock.elapsed();
 
     let gpu = gpu()?;
@@ -1167,6 +1263,16 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         count: None,
     };
     let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
+    let storage = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::VERTEX,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
     let glayout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
         entries: &[
@@ -1179,6 +1285,8 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            storage(7),
+            storage(8),
         ],
     });
     let tone_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1278,10 +1386,30 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         }
         None => [0.0; 4],
     };
+    let joints_buf = d.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 64 * joint_count.max(1) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let cubes_buf = d.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 96 * actors.len().max(1) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
     let gbind = d.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &glayout,
         entries: &[
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: joints_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: cubes_buf.as_entire_binding(),
+            },
             wgpu::BindGroupEntry {
                 binding: 0,
                 resource: gbuf.as_entire_binding(),
@@ -1391,20 +1519,31 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         immediate_size: 0,
     });
     let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x2, 4 => Float32x4, 5 => Float32x2, 6 => Float32x3, 7 => Float32x2];
-    // Pipelines by (alpha, two-sided).
-    let pipeline = |alpha: Alpha, two_sided: bool| {
+    let skin_attrs = wgpu::vertex_attr_array![8 => Float32x4, 9 => Float32x4];
+    // Pipelines by (alpha, two-sided, skinned).
+    let pipeline = |alpha: Alpha, two_sided: bool, skinned: bool| {
+        let rest = wgpu::VertexBufferLayout {
+            array_stride: (STRIDE * 4) as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &attrs,
+        };
+        let skin = wgpu::VertexBufferLayout {
+            array_stride: 32,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &skin_attrs,
+        };
         d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: None,
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &module,
-                entry_point: Some("vs"),
+                entry_point: Some(if skinned { "vs_skin" } else { "vs" }),
                 compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: (STRIDE * 4) as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &attrs,
-                })],
+                buffers: &if skinned {
+                    vec![Some(rest), Some(skin)]
+                } else {
+                    vec![Some(rest)]
+                },
             },
             primitive: wgpu::PrimitiveState {
                 cull_mode: (!two_sided).then_some(wgpu::Face::Back),
@@ -1445,10 +1584,14 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         })
     };
     let mut pipes = HashMap::new();
-    for m in &mats {
-        pipes
-            .entry((m.alpha as u8, m.two_sided))
-            .or_insert_with(|| pipeline(m.alpha, m.two_sided));
+    for mesh in &meshes {
+        let skinned = !mesh.skin.is_empty();
+        for dr in &mesh.draws {
+            let m = &mats[dr.0];
+            pipes
+                .entry((m.alpha as u8, m.two_sided, skinned))
+                .or_insert_with(|| pipeline(m.alpha, m.two_sided, skinned));
+        }
     }
     let tone = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: None,
@@ -1510,7 +1653,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         bloom_pipe("top"),
     ];
 
-    let gpu_meshes: Vec<(wgpu::Buffer, wgpu::Buffer)> = meshes
+    let gpu_meshes: Vec<(wgpu::Buffer, wgpu::Buffer, Option<wgpu::Buffer>)> = meshes
         .iter()
         .map(|m| {
             let v = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1523,7 +1666,14 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 contents: bytes(&m.indices),
                 usage: wgpu::BufferUsages::INDEX,
             });
-            (v, i)
+            let sk = (!m.skin.is_empty()).then(|| {
+                d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: None,
+                    contents: bytes(&m.skin),
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
+            });
+            (v, i, sk)
         })
         .collect();
     let tris: usize = meshes.iter().map(|m| m.indices.len() / 3).sum();
@@ -1681,6 +1831,21 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 g.extend(look.curve);
                 g.extend(lm_uniform);
                 gpu.queue.write_buffer(&gbuf, 0, bytes(&g));
+                if !actors.is_empty() {
+                    let mut jm = Vec::with_capacity(joint_count * 16);
+                    for a in &actors {
+                        a.pose(doc, &ch, t, &mut jm);
+                    }
+                    gpu.queue.write_buffer(&joints_buf, 0, bytes(&jm));
+                    let n = actors.len();
+                    let c: Vec<f32> = cubes[k * n..(k + 1) * n]
+                        .iter()
+                        .flatten()
+                        .flatten()
+                        .copied()
+                        .collect();
+                    gpu.queue.write_buffer(&cubes_buf, 0, bytes(&c));
+                }
 
                 let mut enc = d.create_command_encoder(&Default::default());
                 {
@@ -1731,9 +1896,13 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                     for (mi, di, _) in order {
                         let (mat, first, count, _, _) = meshes[mi].draws[di];
                         let m = &mats[mat];
-                        pass.set_pipeline(&pipes[&(m.alpha as u8, m.two_sided)]);
+                        let sk = gpu_meshes[mi].2.as_ref();
+                        pass.set_pipeline(&pipes[&(m.alpha as u8, m.two_sided, sk.is_some())]);
                         pass.set_bind_group(1, &binds[mat], &[]);
                         pass.set_vertex_buffer(0, gpu_meshes[mi].0.slice(..));
+                        if let Some(sk) = sk {
+                            pass.set_vertex_buffer(1, sk.slice(..));
+                        }
                         pass.set_index_buffer(
                             gpu_meshes[mi].1.slice(..),
                             wgpu::IndexFormat::Uint32,
@@ -1821,10 +1990,12 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
     result?;
     let drawn = draw_start.elapsed();
     Ok(format!(
-        "{} frames {w}x{h} to {}: {} files, {tris} triangles, {} textures; load {:.1} s, draw {:.1} s ({:.0} ms/frame)",
+        "{}{} frames {w}x{h} to {}: {} files, {} actors, {tris} triangles, {} textures; load {:.1} s, draw {:.1} s ({:.0} ms/frame)",
+        notes.iter().map(|n| n.clone() + "\n").collect::<String>(),
         tm.count,
         out.display(),
         files.len(),
+        actors.len(),
         paths.len(),
         loaded.as_secs_f64(),
         drawn.as_secs_f64(),
