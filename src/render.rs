@@ -2333,15 +2333,14 @@ struct SO {
         if (length(side) < 1e-4) { side = cross(axis.xyz, vec3<f32>(0.0, 0.0, 1.0)); }
         w = p + axis.xyz * q.x * axis.w + normalize(side) * q.y * size;
     } else if (c.a > 5.5) {
-        // An upright rope strip facing the camera, no end caps, fading out as its width on
-        // screen (a fraction of the screen's height) grows from axis.x to axis.y.
-        // shortcut: the width measured at the strip's centre, straight up the view.
+        // An upright rope strip facing the camera, no end caps, its colour faded as spritecard's
+        // trail VS does (m_bEnableFadingAndClamping): by half-width over distance from the eye,
+        // 1 at axis.x down to 0 at axis.y.
         let side = normalize(cross(vec3<f32>(0.0, 0.0, 1.0), e));
-        w = p + vec3<f32>(0.0, 0.0, q.x * axis.w) + side * q.y * size;
-        let c0 = vec4<f32>(p, 1.0) * g.clip;
-        let c1 = vec4<f32>(p + cross(side, e) * size, 1.0) * g.clip;
-        let on_screen = abs(c1.y / c1.w - c0.y / c0.w);
-        fade = select(0.0, saturate((axis.y - on_screen) / (axis.y - axis.x)), c0.w > 0.0);
+        let mid = p + vec3<f32>(0.0, 0.0, q.x * axis.w);
+        w = mid + side * q.y * size;
+        let rd = size / max(distance(g.eye.xyz, mid), 1e-3);
+        fade = saturate((axis.y - rd) / (axis.y - axis.x));
     } else if (c.a < 1.5) {
         var side = cross(axis.xyz, e);
         if (length(side) < 1e-4) { side = cross(axis.xyz, vec3<f32>(0.0, 0.0, 1.0)); }
@@ -2360,10 +2359,25 @@ struct SO {
     }
     o.q = q;
     o.c = vec4<f32>(c.rgb * fade, c.a);
-    o.dark = axis.w;
+    // The puddle's darkness, or (rope strips) whether the beam's texture layers apply.
+    o.dark = select(axis.w, axis.z, c.a > 5.5 && c.a < 6.5);
     o.w = w;
     return o;
 }
+// The banner auras' colour lookup gradients (the beam's, or with `rays` the exploded aura
+// rays'), their stops' grey bytes / 255 interpolated linearly, 0 before the first and 1
+// after the last.
+fn rope_lookup(x: f32, rays: bool) -> f32 {
+    var p = array<f32, 6>(0.043928, 0.056848, 0.322997, 0.343669, 0.633075, 0.658915);
+    if (rays) { p = array<f32, 6>(0.043928, 0.186047, 0.322997, 0.527132, 0.731266, 0.878553); }
+    let v = array<f32, 6>(0.0, 72.0, 91.0, 178.0, 196.0, 255.0);
+    if (x <= p[0]) { return 0.0; }
+    for (var k = 1; k < 6; k++) {
+        if (x <= p[k]) { return mix(v[k - 1], v[k], (x - p[k - 1]) / (p[k] - p[k - 1])) / 255.0; }
+    }
+    return 1.0;
+}
+
 @fragment fn fs_sprite(i: SO) -> @location(0) vec4<f32> {
     if (i.c.a > 9.95) {
         // A dark disc: glow_large_medium's alpha (1 out to 0.745 of the radius, then a tail
@@ -2415,10 +2429,28 @@ struct SO {
         // (m_flDiffuseAmount 1: rgb * (light + self-illum)) and noise_flow_warp's distortion
         // (uv -= (srgb(d.rg) - 0.5) * 2 * m_flDistortion * 0.125 * d.a). Draw those, then use it.
         // shortcut: beam_generic_7's alpha taken as smoothstep(1 - |2u - 1|) (within 0.04).
-        let u = (i.q.y * 0.5 + 0.5) * 0.75;
-        let k = saturate(u / 0.25) * saturate((1.0 - u) / 0.22)
-            * smoothstep(0.0, 1.0, 1.0 - abs(2.0 * u - 1.0));
-        return vec4<f32>(i.c.rgb * k, 0.0);
+        // The banner auras' rope layers (spritecard, decompiled), U scaled about the middle,
+        // (u - 0.5) / 0.75 + 0.5, clamped. 1 the beam: beam_generic_7 (rgb white, alpha its
+        // profile); 2 the rays: that texture replaced by its gradient (black, white over
+        // 0.25..0.78, black; alpha 1), times noise_gaussian. Then a 1D colour lookup (the
+        // previous rgb * alpha to sRGB as the coordinate; its stepped gradient taken as sRGB)
+        // for rgb, noise_gaussian multiplied into rgb at 0.7 (its alpha is 1), added
+        // premultiplied.
+        // shortcut: noise_gaussian as its mean 0.4, so the 0.7 blend is * 0.58; the
+        // noise_flow_warp distortion and depth feathering left out.
+        let uc = clamp(i.q.y * 0.5 / 0.75 + 0.5, 0.0, 1.0);
+        var a = 1.0;
+        var p = 1.0;
+        if (i.dark < 1.5) {
+            a = smoothstep(0.0, 1.0, 1.0 - abs(2.0 * uc - 1.0));
+            p = a;
+        } else {
+            p = saturate(uc / 0.250646) * saturate((1.0 - uc) / 0.222222) * 0.149;
+        }
+        let s = select(1.055 * pow(p, 1.0 / 2.4) - 0.055, 12.92 * p, p <= 0.0031308);
+        let gb = rope_lookup(s, i.dark > 1.5);
+        let g = select(pow((gb + 0.055) / 1.055, 2.4), gb / 12.92, gb <= 0.04045);
+        return vec4<f32>(i.c.rgb * g * 0.405 * a, 0.0);
     }
     if (i.c.a > 4.5) {
         // A puddle: a disc with a wavy edge.

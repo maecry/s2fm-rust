@@ -232,6 +232,8 @@ struct Rope {
     overbright: f32,
     /// m_flStartFadeSize, m_flEndFadeSize (m_bEnableFadingAndClamping).
     fade: [f32; 2],
+    /// Which texture layers render.rs's shape 6 draws (`axis.z`): 1 the beam's, 2 the rays'.
+    layers: f32,
     along_alpha: &'static [Key],
     along_radius: &'static [Key],
     age_alpha: &'static [Key],
@@ -249,12 +251,13 @@ const ALONG_RADIUS: &[Key] = &[
 const BEAM: Rope = Rope {
     height: 500.0,
     radius: 100.0,
-    // Its m_nMaxParticles is 32, but the plate's shaft peaks where i / 15 puts it (the 16
-    // emitted), not i / 31.
+    // PF_TYPE_PARTICLE_NUMBER_NORMALIZED divides by the live count less one (16 emitted),
+    // not by m_nMaxParticles 32.
     max: 16.0,
     colour: [235.0, 219.0, 196.0],
     overbright: 1.0,
     fade: [0.3, 0.5],
+    layers: 1.0,
     along_alpha: &[
         [0.062055, 0.0, 0.0, 0.0],
         [0.234454, 0.3132, 2.923401, 2.923401],
@@ -287,6 +290,7 @@ const RAYS: Rope = Rope {
     colour: [229.0, 208.0, 160.0],
     overbright: 1.5,
     fade: [0.4, 0.7],
+    layers: 2.0,
     along_alpha: &[
         [0.0, 0.0, 17.590769, 17.590769],
         [0.056848, 1.0, 2.856, 2.856],
@@ -314,9 +318,9 @@ const RAYS: Rope = Rope {
 impl Rope {
     /// The rope as strips (shape 6) over `p0` at collection age `age` (s): its particles'
     /// radius and alpha straight-lined between them, four strips a span.
-    /// shortcut: no noise or UV-distortion textures or depth feathering;
-    /// particle number normalization and path steps (i / 19) fitted to the plate, not read
-    /// from particles.dll.
+    /// Path steps i / 19 (C_INIT_CreateSequentialPathV2 assigning 20) and the curves over
+    /// particle number at i / 15 (16 live), as particles.dll has them.
+    /// shortcut: no UV-distortion texture or depth feathering.
     fn strips(&self, p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
         let (ka, kr) = (curve(self.age_alpha, age), curve(self.age_radius, age));
         let c = self
@@ -341,7 +345,7 @@ impl Rope {
                     pos: [p0[0], p0[1], p0[2] + z],
                     size: r,
                     colour: [c[0] * a, c[1] * a, c[2] * a, 6.0],
-                    axis: [self.fade[0], self.fade[1], 0.0, half],
+                    axis: [self.fade[0], self.fade[1], self.layers, half],
                 });
             }
         }
