@@ -1097,7 +1097,8 @@ fn hable(x: vec3<f32>) -> vec3<f32> {
 @group(0) @binding(6) var bloom_s: sampler;
 // Effects (effects.rs): one quad per sprite. a = shape: 0 a soft disc facing the camera, 1 a
 // streak along axis.xyz (half length axis.w), 2 a ring flat on the ground, 3 a dark mark on the
-// ground (opacity axis.w). Glows add light; the dark mark covers.
+// ground (opacity axis.w), 4 a glowing square card facing the camera. Glows add light; the dark
+// mark covers.
 struct SO {
     @builtin(position) pos: vec4<f32>,
     @location(0) q: vec2<f32>,
@@ -1112,7 +1113,7 @@ struct SO {
     let q = corners[vi];
     let e = normalize(g.eye.xyz - p);
     var w: vec3<f32>;
-    if (c.a < 0.5) {
+    if (c.a < 0.5 || c.a > 3.5) {
         var r = cross(e, vec3<f32>(0.0, 0.0, 1.0));
         if (length(r) < 1e-4) { r = vec3<f32>(1.0, 0.0, 0.0); }
         r = normalize(r);
@@ -1122,8 +1123,8 @@ struct SO {
         if (length(side) < 1e-4) { side = cross(axis.xyz, vec3<f32>(0.0, 0.0, 1.0)); }
         w = p + axis.xyz * q.x * (axis.w + size) + normalize(side) * q.y * size;
     } else {
-        // Lifted off the ground so the depth test keeps it.
-        w = p + vec3<f32>(q * size, 1.5);
+        // Lifted off the ground so the depth test keeps it (effect points sit a little low).
+        w = p + vec3<f32>(q * size, 4.0);
     }
     var o: SO;
     o.pos = vec4<f32>(w, 1.0) * g.clip;
@@ -1133,6 +1134,12 @@ struct SO {
     return o;
 }
 @fragment fn fs_sprite(i: SO) -> @location(0) vec4<f32> {
+    if (i.c.a > 3.5) {
+        // A card: a hard bright square inside a soft glow.
+        let e = max(abs(i.q.x), abs(i.q.y));
+        let k = select(pow(1.0 - e, 2.0) * 0.6, 1.0, e < 0.45);
+        return vec4<f32>(i.c.rgb * k * select(0.35, 1.0, e < 0.45), 0.0);
+    }
     let r = length(i.q);
     if (r > 1.0) { discard; }
     if (i.c.a > 2.5) {

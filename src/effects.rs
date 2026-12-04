@@ -31,15 +31,18 @@ pub enum Kind {
 pub fn kind(file: &str) -> Option<Kind> {
     let name = file.rsplit('/').next().unwrap_or(file);
     let has = |k: &str| name.contains(k);
+    if has("smoke") {
+        return None;
+    }
     Some(if has("ground_dark") || has("scorch") {
         Kind::Scorch
     } else if has("ground") && has("projected") {
         Kind::Ring
     } else if has("muzzle_flash") {
         Kind::Muzzle
-    } else if has("impact") || has("_hit") {
+    } else if has("impact") || has("_hit") || has("bounce") {
         Kind::Impact
-    } else if has("explode") || has("explosion") || has("strike") || has("bounce") {
+    } else if has("explode") || has("explosion") || has("strike") {
         Kind::Burst
     } else if has("tracer") {
         Kind::Tracer
@@ -72,9 +75,9 @@ fn lifetime(k: Kind) -> f64 {
     match k {
         Kind::Tracer => 0.05,
         Kind::Muzzle => 0.07,
-        Kind::Burst => 0.6,
+        Kind::Burst => 0.5,
         Kind::Impact => 0.2,
-        Kind::Ring => 0.5,
+        Kind::Ring => 0.35,
         Kind::Scorch => 6.0,
         Kind::Projectile => 0.0,
     }
@@ -135,7 +138,8 @@ pub fn spans(keys: &[(f64, bool)]) -> Vec<(f64, Option<f64>)> {
 }
 
 /// One sprite: centre (inches), size (inches), colour (linear HDR, a = shape: 0 soft disc,
-/// 1 streak along `axis`, 2 ring on the ground, 3 dark ground mark), axis (xyz; w unused).
+/// 1 streak along `axis`, 2 ring on the ground, 3 dark ground mark, 4 glowing square card),
+/// axis (xyz; w: a streak's half length, a mark's opacity).
 #[derive(Clone, Copy, Debug)]
 pub struct Sprite {
     pub pos: [f32; 3],
@@ -165,7 +169,8 @@ impl System {
         let keys = ch.switches(doc, self.el, "emitting");
         let c = colour(&self.file);
         for (start, stop) in spans(&keys) {
-            if t < start {
+            // Particles show from the frame after they are emitted (SFM plates).
+            if t <= start {
                 continue;
             }
             let age = t - start;
@@ -228,51 +233,85 @@ impl System {
                     });
                 }
                 Kind::Burst | Kind::Impact => {
-                    let small = self.kind == Kind::Impact;
-                    let life = lifetime(self.kind);
+                    let name = self.file.rsplit('/').next().unwrap_or("");
+                    // Scrap cards hang in the air about twice as long as the sparks.
+                    let life = lifetime(self.kind) * if name.contains("model") { 2.0 } else { 1.0 };
                     if age > life {
                         continue;
                     }
                     let k = (1.0 - age / life) as f32;
-                    // The flash: big and short.
-                    let flash = if small { 0.05 } else { 0.15 };
-                    if age < flash {
-                        let fk = (1.0 - age / flash) as f32;
+                    // (flash size and seconds, pieces, speed range, piece size, streak length per
+                    // unit of speed (0: a round chunk), brightness, toward white)
+                    let (flash, pieces, speed, size, streak, bright, white) =
+                        if self.kind == Kind::Impact {
+                            ((8.0, 0.05), 8, (60.0, 200.0), 0.8, 0.012, 10.0, 0.3)
+                        } else if name.contains("sparks") {
+                            ((0.0, 0.0), 24, (200.0, 500.0), 0.5, 0.015, 12.0, 0.15)
+                        } else if name.contains("model") {
+                            // Scrap: glowing square cards (streak -1).
+                            ((0.0, 0.0), 20, (150.0, 380.0), 9.0, -1.0, 10.0, 0.2)
+                        } else {
+                            ((80.0, 0.15), 16, (200.0, 450.0), 1.5, 0.015, 14.0, 0.3)
+                        };
+                    let tone = |b: f32| {
+                        std::array::from_fn::<f32, 3, _>(|j| (c[j] + (1.0 - c[j]) * white) * b)
+                    };
+                    if age < flash.1 {
+                        let fk = (1.0 - age / flash.1) as f32;
+                        let [r, g, b] = tone(6.0 * fk);
                         out.push(Sprite {
                             pos: f(p0),
-                            size: if small { 8.0 } else { 40.0 },
-                            colour: [c[0] * 6.0 * fk, c[1] * 5.0 * fk, c[2] * 4.0 * fk, 0.0],
+                            size: flash.0,
+                            colour: [r, g, b, 0.0],
                             axis: [0.0; 4],
                         });
                     }
-                    // Sparks: thrown out and up, falling, streaked along their way.
-                    let (sparks, fast) = if small { (8, 0.4) } else { (24, 1.0) };
-                    for i in 0..sparks {
-                        let r = |j: u32| hash(self.seed.wrapping_mul(97).wrapping_add(i * 7 + j));
-                        let yaw = r(0) as f64 * std::f64::consts::TAU;
-                        let up = 0.2 + 0.8 * r(1) as f64;
-                        let speed = (150.0 + 350.0 * r(2) as f64) * fast;
+                    // Pieces thrown out and up, falling, streaked along their way.
+                    let [r, g, b] = tone(bright * k);
+                    for i in 0..pieces {
+                        let rnd = |j: u32| {
+                            hash(self.seed.wrapping_mul(97).wrapping_add(i * 7 + j)) as f64
+                        };
+                        let yaw = rnd(0) * std::f64::consts::TAU;
+                        // Scrap cards go mostly up.
+                        let up = if streak < 0.0 {
+                            0.55 + 0.45 * rnd(1)
+                        } else {
+                            0.2 + 0.8 * rnd(1)
+                        };
+                        let sp = speed.0 + (speed.1 - speed.0) * rnd(2);
                         let side = (1.0 - up * up).sqrt();
                         let v = [
-                            yaw.cos() * side * speed,
-                            yaw.sin() * side * speed,
-                            up * speed - 386.0 * age,
+                            yaw.cos() * side * sp,
+                            yaw.sin() * side * sp,
+                            up * sp - 386.0 * age,
                         ];
                         let pos = [
-                            p0[0] + yaw.cos() * side * speed * age,
-                            p0[1] + yaw.sin() * side * speed * age,
-                            p0[2] + up * speed * age - 193.0 * age * age,
+                            p0[0] + yaw.cos() * side * sp * age,
+                            p0[1] + yaw.sin() * side * sp * age,
+                            p0[2] + up * sp * age - 193.0 * age * age,
                         ];
                         let vl = v.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-6);
                         out.push(Sprite {
                             pos: f(pos),
-                            size: 0.8,
-                            colour: [c[0] * 10.0 * k, c[1] * 8.0 * k, c[2] * 6.0 * k, 1.0],
+                            size: size as f32,
+                            colour: [
+                                r,
+                                g,
+                                b,
+                                if streak > 0.0 {
+                                    1.0
+                                } else if streak < 0.0 {
+                                    4.0
+                                } else {
+                                    0.0
+                                },
+                            ],
                             axis: [
                                 (v[0] / vl) as f32,
                                 (v[1] / vl) as f32,
                                 (v[2] / vl) as f32,
-                                (vl * 0.012) as f32,
+                                (vl * f64::max(streak, 0.0)) as f32,
                             ],
                         });
                     }
@@ -283,10 +322,14 @@ impl System {
                         continue;
                     }
                     let k = (1.0 - age / life) as f32;
+                    // Out to the radius the game puts in control point 1's x (150 by default).
+                    let radius = self
+                        .point(doc, ch, 1, t)
+                        .map_or(150.0, |r| if r[0] > 0.0 { r[0] } else { 150.0 });
                     out.push(Sprite {
                         pos: f(p0),
-                        size: (40.0 + 260.0 * (age / life).sqrt()) as f32,
-                        colour: [c[0] * 3.0 * k, c[1] * 3.0 * k, c[2] * 3.0 * k, 2.0],
+                        size: (radius * (0.3 + 0.7 * (age / life).sqrt())) as f32,
+                        colour: [c[0] * 0.4 * k, c[1] * 0.4 * k, c[2] * 0.4 * k, 2.0],
                         axis: [0.0; 4],
                     });
                 }
