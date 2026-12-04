@@ -541,6 +541,28 @@ fn nibble_mark(head: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
     });
 }
 
+/// ratking_nibble_projectile.vpcf's glow (its second renderer): one particle at control point
+/// 0, radius 30 times a curve over the collection age (1 -> 0.5 by 1 s), glow04 alpha blended,
+/// colour [212 133 38] * overbright 2, self-lit (self-illum 1, diffuse 0).
+/// shortcut: its first renderer (noise_ethereal_tile, whose alpha is 1, radius * 1.5) shows no
+/// square on the plates, why not traced, so left out; the UV distortion and depth bias -10
+/// left out. The rat and its trail are children (`nibble_rat`; the trail not drawn).
+fn nibble_glow(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
+    const SHRINK: &[Key] = &[
+        [0.0, 1.0, 0.0, 0.0],
+        [0.085381, 1.0, -1.033517, -1.033517],
+        [0.366515, 0.6212, -0.546676, -0.546676],
+        [1.0, 0.5, -0.191323, -0.191323],
+    ];
+    let c = [212.0f32, 133.0, 38.0].map(|c| crate::vmat::srgb_to_linear(c / 255.0) * 2.0);
+    out.push(Sprite {
+        pos: p0,
+        size: 30.0 * curve(SHRINK, age),
+        colour: [c[0], c[1], c[2], 11.0],
+        axis: [0.0; 4],
+    });
+}
+
 /// One sprite: centre (inches), size (inches), colour (linear HDR, a = shape: 0 soft disc,
 /// 1 streak along `axis`, 2 ring on the ground, 3 dark ground mark, 4 glowing square card,
 /// 6 an upright rope strip: half length `axis.w`, half width `size`, fading out as its
@@ -548,7 +570,8 @@ fn nibble_mark(head: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
 /// alpha-blended rope strip along `axis.xyz` (rgb premultiplied): half length `axis.w`, half
 /// width `size`, 8 + 0.9 alpha a lit smoke puff facing the camera (rgb premultiplied, times
 /// the light there), 9 the nibble icon facing the camera (rolled by `axis.x`, alpha from
-/// `MARK_ICON`), 10 a dark disc facing the camera (glow_large_medium's alpha)), axis (xyz; w: a streak's half
+/// `MARK_ICON`), 10 a dark disc facing the camera (glow_large_medium's alpha), 11 a glow facing
+/// the camera (glow04's alpha, alpha blended)), axis (xyz; w: a streak's half
 /// length, a mark's opacity).
 #[derive(Clone, Copy, Debug)]
 pub struct Sprite {
@@ -572,12 +595,29 @@ fn bias(x: f32, b: f32) -> f32 {
     x / ((1.0 / b - 2.0) * (1.0 - x) + 1.0)
 }
 
-/// One rat of the swarm debuff (`System::rats`): position (inches), yaw (radians), model
-/// scale and run-clip time (s).
-pub type Rat = ([f32; 3], f32, f32, f32);
+/// One ratking_minion model a Rat King effect draws (`System::rats`).
+#[derive(Clone, Copy, Debug)]
+pub struct Rat {
+    /// Position, inches.
+    pub pos: [f32; 3],
+    /// Orientation, an (x, y, z, w) quaternion.
+    pub rot: [f32; 4],
+    pub scale: f32,
+    /// Time into its clip, s.
+    pub time: f32,
+    /// Its clip, an index into `RAT_CLIPS`.
+    pub clip: usize,
+}
 
-/// The run clip the swarm's rats play (ratking_minion's first sequence).
-pub const RAT_CLIP: &str = "rat_pack_run_01";
+/// The clips the rats play: the swarm's run, the nibble projectile's leap.
+pub const RAT_CLIPS: [&str; 2] = ["rat_pack_run_01", "rat_release"];
+
+const NIBBLE_PROJECTILE: &str = "ratking_nibble_projectile.vpcf";
+
+/// A turn of `a` radians about z as an (x, y, z, w) quaternion.
+fn yaw_quat(a: f32) -> [f32; 4] {
+    [0.0, 0.0, (a / 2.0).sin(), (a / 2.0).cos()]
+}
 
 /// ratking_ratswarm_debuff_models.vpcf, as particles.dll moves its particles: control point
 /// 3's x (the stacks) a second (its emit rate maps that x times m_flMultFactor 1), each living 1.5..2 s; born 10..(20 -> 40 by the stacks,
@@ -649,18 +689,62 @@ fn swarm_rats(p0: [f32; 3], stacks: f32, reach: f32, age: f32, seed: u32, out: &
             }
             left -= step;
         }
-        out.push((
-            [p0[0] + p[0], p0[1] + p[1], p0[2] + p[2]],
-            facing[1].atan2(facing[0]) + std::f32::consts::PI,
-            (1.0 + bias(h(7), 0.5 - 0.55 / 2.0)) * curve(SCALE, t / life),
-            t + 2.0 / 30.0,
-        ));
+        out.push(Rat {
+            pos: [p0[0] + p[0], p0[1] + p[1], p0[2] + p[2]],
+            rot: yaw_quat(facing[1].atan2(facing[0]) + std::f32::consts::PI),
+            scale: (1.0 + bias(h(7), 0.5 - 0.55 / 2.0)) * curve(SCALE, t / life),
+            time: t + 2.0 / 30.0,
+            clip: 0,
+        });
+    }
+}
+
+/// ratking_nibble_projectile_model.vpcf: ratking_minion at control point 0 (C_OP_PositionLock
+/// with its rotation), turned as the control point is, scale 2 times a curve over the collection age (0.1 -> 1 by 0.21 s), playing rat_release at
+/// m_flAnimationRate 45, looped.
+/// shortcut: C_OP_RemapTransformOrientationToRotations' [0 -90 0] and the renderer's
+/// m_bOrientZ taken to cancel (the control point's turn alone matches the plates; not traced);
+/// the rate taken as frames a second over a 30 a second clip; skins left out.
+fn nibble_rat(p0: [f32; 3], q: [f32; 4], age: f32) -> Rat {
+    const SCALE_IN: &[Key] = &[
+        [0.0, 0.1, 8.0304, 8.0304],
+        [0.076067, 0.710848, 4.259406, 4.259406],
+        [0.211297, 1.0, 0.312958, 0.312958],
+        [1.0, 1.0, 0.0, 0.0],
+    ];
+    Rat {
+        pos: p0,
+        rot: q,
+        scale: 2.0 * curve(SCALE_IN, age),
+        time: age * 45.0 / 30.0,
+        clip: 1,
     }
 }
 
 impl System {
-    /// The rats of a rat swarm debuff at `t` (`swarm_rats`), while it emits.
+    /// The rats of a rat swarm debuff at `t` (`swarm_rats`), while it emits, and of a nibble
+    /// projectile (`nibble_rat`).
     pub fn rats(&self, doc: &Doc, ch: &Channels, t: f64, out: &mut Vec<Rat>) {
+        if self.file.ends_with(NIBBLE_PROJECTILE) {
+            for (start, stop) in spans(&ch.switches(doc, self.el, "emitting")) {
+                // C_OP_EndCapTimedDecay 0.1 after it stops.
+                if t <= start || stop.is_some_and(|s| t > s + 0.1) {
+                    continue;
+                }
+                let (Some(p0), Some(q)) = (
+                    self.point(doc, ch, 0, t),
+                    self.points
+                        .first()
+                        .and_then(|&tr| ch.value(doc, tr, "orientation", t))
+                        .filter(|q| q.len() == 4),
+                ) else {
+                    continue;
+                };
+                let q = [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32];
+                out.push(nibble_rat(p0.map(|x| x as f32), q, (t - start) as f32));
+            }
+            return;
+        }
         if self.kind != Kind::Swarm {
             return;
         }
@@ -893,6 +977,10 @@ impl System {
                 }
                 Kind::Projectile => {
                     if stop.is_some_and(|s| t > s) {
+                        continue;
+                    }
+                    if self.file.ends_with(NIBBLE_PROJECTILE) {
+                        nibble_glow(f(p0), age as f32, out);
                         continue;
                     }
                     out.push(Sprite {

@@ -2381,6 +2381,12 @@ fn rope_lookup(x: f32, rays: bool) -> f32 {
 }
 
 @fragment fn fs_sprite(i: SO) -> @location(0) vec4<f32> {
+    if (i.c.a > 10.95) {
+        // A glow: glow04's alpha by radius (its mean ring alpha, fitted within 0.034: 0.98 out
+        // to 0.14 of the radius, down to 0 at 0.76), its rgb taken as 1, alpha blended.
+        let k = 0.98 * (1.0 - smoothstep(0.14, 0.76, length(i.q)));
+        return vec4<f32>(i.c.rgb * k, k);
+    }
     if (i.c.a > 9.95) {
         // A dark disc: glow_large_medium's alpha (1 out to 0.745 of the radius, then a tail
         // fitted to it: 0.52 at 0.8, 0.16 at 0.9), alpha blended.
@@ -2823,15 +2829,14 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
     }
     // The rat swarm debuff's rats (effects::swarm_rats): RATS copies of the rat, skinned like
     // the actors after them, each posed every frame from its clip (folded away when unused).
-    let rig = if systems
-        .iter()
-        .any(|s| s.kind == crate::effects::Kind::Swarm)
-    {
+    let rig = if systems.iter().any(|s| {
+        s.kind == crate::effects::Kind::Swarm || s.file.ends_with("ratking_nibble_projectile.vpcf")
+    }) {
         let glb = assets.join("deadlock-models/models/heroes_wip/ratking/ratking_minion.glb");
-        match crate::actors::Rig::load(&glb, crate::effects::RAT_CLIP) {
+        match crate::actors::Rig::load(&glb, &crate::effects::RAT_CLIPS) {
             Ok(r) => Some(r),
             Err(e) => {
-                notes.push(format!("swarm rats not drawn: {e}"));
+                notes.push(format!("rats not drawn: {e}"));
                 None
             }
         }
@@ -2913,7 +2918,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 })
                 .chain((0..rat_slots).map(move |s| {
                     rats.get(s).map_or([0.0; 3], |r| {
-                        [r.0[0] as f64, r.0[1] as f64, r.0[2] as f64 + 5.0]
+                        [r.pos[0] as f64, r.pos[1] as f64, r.pos[2] as f64 + 5.0]
                     })
                 }))
         })
@@ -4485,7 +4490,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                     }
                     if let Some(rig) = &rig {
                         for s in 0..rat_slots {
-                            rig.pose(rats[k].get(s).copied(), &mut jm);
+                            rig.pose(rats[k].get(s), &mut jm);
                         }
                     }
                     gpu.queue.write_buffer(&joints_buf, 0, bytes(&jm));

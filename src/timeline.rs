@@ -46,22 +46,29 @@ pub fn timing(doc: &Doc) -> Result<Timing, String> {
 }
 
 /// Every channel by the (element, attribute) it drives, with its clip's shift
-/// (shot ticks = log ticks + shift).
-pub struct Channels(HashMap<(usize, String), (usize, i64)>);
+/// (shot ticks = log ticks + shift) and end (shot ticks).
+pub struct Channels(HashMap<(usize, String), (usize, i64, i64)>);
 
 impl Channels {
     pub fn new(doc: &Doc) -> Channels {
         let mut map = HashMap::new();
         for c in (0..doc.elements.len()).filter(|&i| doc.elements[i].ty == "DmeChannelsClip") {
             let tf = elem(doc, c, "timeFrame");
-            let shift = time_of(doc, tf, "start") - time_of(doc, tf, "offset");
+            let (start, duration) = (time_of(doc, tf, "start"), time_of(doc, tf, "duration"));
+            // SFM never runs a clip of no length (its attributes keep their own values): the
+            // ratking guide's late effect clips carry negative durations and show nothing.
+            if duration <= 0 {
+                continue;
+            }
+            let shift = start - time_of(doc, tf, "offset");
+            let end = start + duration;
             for ch in elems(doc, c, "channels") {
                 let attr = match doc.elements[ch].get("toAttribute") {
                     Some(Value::Str(s)) => s.clone(),
                     _ => continue,
                 };
                 if let Some(to) = elem(doc, ch, "toElement") {
-                    map.insert((to, attr), (ch, shift));
+                    map.insert((to, attr), (ch, shift, end));
                 }
             }
         }
@@ -70,14 +77,15 @@ impl Channels {
 
     /// The value `attr` of element `el` has at shot time `t` (seconds): its channel's log
     /// sampled linearly (quaternions normalized, shortest way), held before the first and after
-    /// the last key; the attribute's own value when no channel with keys drives it.
+    /// the last key and from its clip's end; the attribute's own value when no channel with
+    /// keys drives it.
     pub fn value(&self, doc: &Doc, el: usize, attr: &str, t: f64) -> Option<Vec<f64>> {
         let own = || match doc.elements[el].get(attr)? {
             Value::Float(f) => Some(vec![*f as f64]),
             Value::Floats(_, v) => Some(v.iter().map(|&x| x as f64).collect()),
             _ => None,
         };
-        let Some(&(ch, shift)) = self.0.get(&(el, attr.to_string())) else {
+        let Some(&(ch, shift, end)) = self.0.get(&(el, attr.to_string())) else {
             return own();
         };
         let Some(l) = layer(doc, Some(ch)) else {
@@ -101,7 +109,7 @@ impl Channels {
         if times.is_empty() || times.len() != values.len() {
             return self.operator(doc, ch, t).or_else(own);
         }
-        let lt = t * 10000.0 - shift as f64;
+        let lt = (t * 10000.0).min(end as f64) - shift as f64;
         let i = times.partition_point(|k| matches!(k, Value::Time(k) if (*k as f64) <= lt));
         if i == 0 {
             return value(0);
@@ -117,9 +125,10 @@ impl Channels {
 
 impl Channels {
     /// The keys of the bool `attr` of `el` (a particle system's `emitting`): (shot time in
-    /// seconds, value), in time order; empty when no channel with keys drives it.
+    /// seconds, value), in time order, none past its clip's end (the value there holds);
+    /// empty when no channel with keys drives it.
     pub fn switches(&self, doc: &Doc, el: usize, attr: &str) -> Vec<(f64, bool)> {
-        let Some(&(ch, shift)) = self.0.get(&(el, attr.to_string())) else {
+        let Some(&(ch, shift, end)) = self.0.get(&(el, attr.to_string())) else {
             return Vec::new();
         };
         let Some(l) = layer(doc, Some(ch)) else {
@@ -133,7 +142,7 @@ impl Channels {
             .iter()
             .zip(list("values"))
             .filter_map(|(t, v)| match (t, v) {
-                (Value::Time(t), Value::Bool(b)) => {
+                (Value::Time(t), Value::Bool(b)) if *t as i64 + shift <= end => {
                     Some(((*t as i64 + shift) as f64 / 10000.0, *b))
                 }
                 _ => None,
@@ -230,6 +239,70 @@ pub fn check(doc: &Doc) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    /// A channels clip driving `emitting` of element `on`, keyed true at 1 s and false at 3 s.
+    fn clip(on: &str, duration: &str) -> String {
+        format!(
+            r#""DmeChannelsClip"
+{{
+	"id" "elementid" "{on}0000000-0000-0000-0000-000000000000"
+	"timeFrame" "DmeTimeFrame"
+	{{
+		"id" "elementid" "{on}2222222-0000-0000-0000-000000000000"
+		"start" "time" "0"
+		"duration" "time" "{duration}"
+		"offset" "time" "0"
+	}}
+	"channels" "element_array"
+	[
+		"DmeChannel"
+		{{
+			"id" "elementid" "{on}3333333-0000-0000-0000-000000000000"
+			"toElement" "element" "{on}1111111-0000-0000-0000-000000000000"
+			"toAttribute" "string" "emitting"
+			"log" "DmeBoolLog"
+			{{
+				"id" "elementid" "{on}4444444-0000-0000-0000-000000000000"
+				"layers" "element_array"
+				[
+					"DmeBoolLogLayer"
+					{{
+						"id" "elementid" "{on}5555555-0000-0000-0000-000000000000"
+						"times" "time_array" [ "1", "3" ]
+						"values" "bool_array" [ "1", "0" ]
+					}}
+				]
+			}}
+		}}
+	]
+}}
+"DmeElement"
+{{
+	"id" "elementid" "{on}1111111-0000-0000-0000-000000000000"
+	"name" "string" "{on}"
+	"emitting" "bool" "0"
+}}
+"#
+        )
+    }
+
+    #[test]
+    fn clips_of_no_length_never_run_and_others_hold_from_their_end() {
+        let text = format!(
+            "<!-- dmx encoding keyvalues2 4 format sfm_session 22 -->\n{}{}",
+            clip("a", "-2"),
+            clip("b", "2")
+        );
+        let doc = crate::dmx::read(text.as_bytes()).unwrap();
+        let ch = super::Channels::new(&doc);
+        let el = |name: &str| {
+            (0..doc.elements.len())
+                .find(|&i| doc.elements[i].ty == "DmeElement" && doc.elements[i].name == name)
+                .unwrap()
+        };
+        assert!(ch.switches(&doc, el("a"), "emitting").is_empty());
+        assert_eq!(ch.switches(&doc, el("b"), "emitting"), vec![(1.0, true)]);
+    }
+
     #[test]
     fn quaternions_blend_the_short_way() {
         let a = [0.0, 0.0, 0.0, 1.0];
