@@ -150,11 +150,17 @@ fn npr(vmat: &Json) -> [f32; 4] {
     if vmat["IntParams"]["F_USE_NPR_LIGHTING"].as_i64() != Some(1) {
         return [0.0; 4];
     }
-    // shortcut: a textured transmissive colour (not in the export) counts as mid grey; export
+    // The colour the material compiler filled its transmissive texture with; Valve's default
+    // black mask is none.
+    // shortcut: a painted transmissive texture (no constant) counts as mid grey; export
     // g_tNprTransmissiveColor if those heroes' tops look off.
     let c = &vmat["VectorParams"]["TextureNprTramsissiveColor1"];
+    let black = vmat["TextureParams"]["g_tNprTransmissiveColor"]
+        .as_str()
+        .is_some_and(|t| t.contains("default_black"));
     let lin = |i: usize| {
-        crate::vmat::srgb_to_linear(c.get(i).and_then(Json::as_f64).unwrap_or(0.5) as f32)
+        let d = if black { 0.0 } else { 0.5 };
+        crate::vmat::srgb_to_linear(c.get(i).and_then(Json::as_f64).unwrap_or(d) as f32)
     };
     // 2: no specular on fully rough texels (F_NO_SPECULAR_AT_FULL_ROUGHNESS).
     let on = if vmat["IntParams"]["F_NO_SPECULAR_AT_FULL_ROUGHNESS"].as_i64() == Some(1) {
