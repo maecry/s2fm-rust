@@ -151,8 +151,9 @@ pub fn spans(keys: &[(f64, bool)]) -> Vec<(f64, Option<f64>)> {
 }
 
 /// A spot light as the deferred shader's barn light takes it: position and range (inches),
-/// colour (linear, falloff 1 / d^2 folded in at 1 inch), tan of the outer half angle,
-/// direction, and the inner cone as a fraction of the outer (tan theta / tan phi).
+/// colour (linear, falloff 1 / d^2 folded in at 1 inch), tan of the outer half angle (0 for a
+/// point light, lighting all round), direction, and the inner cone as a fraction of the outer
+/// (tan theta / tan phi).
 #[derive(Clone, Copy, Debug)]
 pub struct Light {
     pub pos: [f32; 3],
@@ -874,6 +875,10 @@ impl System {
     /// shortcut: other heroes' auras carry their own light children; read them when a shot
     /// shows one.
     pub fn lights(&self, doc: &Doc, ch: &Channels, t: f64, out: &mut Vec<Light>) {
+        if self.file.ends_with("ratking_standard_bearer_explode.vpcf") {
+            self.explode_light(doc, ch, t, out);
+            return;
+        }
         let [intensity, theta, phi, radius, height]: [f32; 5] = if self.file.ends_with(BANNER_AURA)
         {
             [4.0, 10.0, 50.0, 300.0, 200.0]
@@ -903,6 +908,34 @@ impl System {
                 tan_phi: phi,
                 dir: [0.0, 0.0, -1.0],
                 inner: theta / phi,
+            });
+        }
+    }
+
+    /// ratking_standard_bearer_explode_light.vpcf (a child of the banner's explosion):
+    /// C_OP_RenderStandardLight's default point light 100 over control point 0, colour
+    /// [253 199 120], intensity 5, radius 150 times the renderer's m_flRadiusMultiplier 8,
+    /// living 0.5 s, alpha faded out over its last 0.7 of it (C_OP_FadeOutSimple).
+    fn explode_light(&self, doc: &Doc, ch: &Channels, t: f64, out: &mut Vec<Light>) {
+        for (start, _) in spans(&ch.switches(doc, self.el, "emitting")) {
+            let x = ((t - start) / 0.5) as f32;
+            if !(x > 0.0 && x < 1.0) {
+                continue;
+            }
+            let Some(p0) = self.point(doc, ch, 0, t) else {
+                continue;
+            };
+            let alpha = ((1.0 - x) / 0.7).min(1.0);
+            // As the auras' lights: sRGB to linear, times the attenuation's quadratic 10000.
+            let colour = [253.0, 199.0, 120.0]
+                .map(|c: f32| crate::vmat::srgb_to_linear(c / 255.0) * 5.0 * alpha * 10000.0);
+            out.push(Light {
+                pos: [p0[0] as f32, p0[1] as f32, p0[2] as f32 + 100.0],
+                range: 150.0 * 8.0,
+                colour,
+                tan_phi: 0.0,
+                dir: [0.0, 0.0, -1.0],
+                inner: 0.0,
             });
         }
     }

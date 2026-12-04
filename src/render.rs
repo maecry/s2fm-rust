@@ -1564,11 +1564,17 @@ fn effect_light_sums(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, ro
         let dv = a.xyz - p;
         let d = length(dv);
         let l = dv / max(d, 1e-4);
-        let ca = dot(-l, c.xyz);
-        if (ca <= 0.0 || d * ca < 1.0 || d * ca > a.w) { continue; }
-        let r = sqrt(max(1.0 - ca * ca, 0.0)) / ca / b.w;
-        if (r >= 1.0) { continue; }
-        let cone = smoothstep(0.0, 1.0, (1.0 - r) / (1.0 - c.w));
+        // A point light (tan phi 0) lights all round, out to its range.
+        var cone = 1.0;
+        if (b.w > 0.0) {
+            let ca = dot(-l, c.xyz);
+            if (ca <= 0.0 || d * ca < 1.0 || d * ca > a.w) { continue; }
+            let r = sqrt(max(1.0 - ca * ca, 0.0)) / ca / b.w;
+            if (r >= 1.0) { continue; }
+            cone = smoothstep(0.0, 1.0, (1.0 - r) / (1.0 - c.w));
+        } else if (d > a.w) {
+            continue;
+        }
         let e = b.rgb * cone * smoothstep(0.0, 1.0, 4.0 - 4.0 * d / a.w) / max(d * d, 1.0) * ssao;
         let nl = saturate(dot(n, l));
         let nv = saturate(dot(n, v));
