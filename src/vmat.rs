@@ -191,12 +191,17 @@ pub fn layer(vmat: &Path, n: u32) -> Option<image::RgbaImage> {
             None,
             tex(&kv, "TextureMask2", root).unwrap_or_else(|| one(255)),
         ),
-        3 => (tex(&kv, "TextureLayer3SelfIllumMask", root), one(255)),
+        3 => (
+            packed_alpha(&kv, 3, root).or_else(|| tex(&kv, "TextureLayer3SelfIllumMask", root)),
+            one(255),
+        ),
         _ => (None, one(255)),
     };
     // Unset inputs take the shader's defaults: colours white, Mask1 and Mask2 1, glow masks 0.
     let color = match n {
-        4 => tex(&kv, "TextureSelfIllumMask2", root).unwrap_or_else(|| one(0)),
+        4 => packed_alpha(&kv, 2, root)
+            .or_else(|| tex(&kv, "TextureSelfIllumMask2", root))
+            .unwrap_or_else(|| one(0)),
         _ => tex(&kv, &format!("TextureColor{n}"), root).unwrap_or_else(|| one(255)),
     };
     let glow = glow.unwrap_or_else(|| one(0));
@@ -226,6 +231,23 @@ pub fn layer(vmat: &Path, n: u32) -> Option<image::RgbaImage> {
         };
         image::Rgba([px[0], px[1], px[2], a])
     }))
+}
+
+/// Layer `n`'s glow mask as the shader reads it: the alpha of the compiled g_tColorN (the
+/// TextureColorN image's texture, decoded raw beside it as `<texture>.png`), grey. The
+/// decompiled vmat's TextureSelfIllumMask2 is not to be trusted: it reads [0 0 0 0] for
+/// textures whose packed alpha is 1 (window_apartment_glass_01's shade).
+fn packed_alpha(kv: &HashMap<String, String>, n: u32, root: &Path) -> Option<image::RgbaImage> {
+    let c = kv.get(&format!("TextureColor{n}"))?;
+    let stem = c.strip_suffix(&format!("_Color{n}.png"))?;
+    let img = image::open(root.join(format!("{stem}.png")))
+        .ok()?
+        .to_rgba8();
+    Some(image::RgbaImage::from_fn(
+        img.width(),
+        img.height(),
+        |x, y| image::Rgba([img.get_pixel(x, y)[3]; 4]),
+    ))
 }
 
 fn linear_to_srgb(v: f32) -> f32 {
