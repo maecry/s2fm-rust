@@ -165,13 +165,16 @@ fn npr(vmat: &Json) -> [f32; 4] {
     [on, lin(0), lin(1), lin(2)]
 }
 
-/// Layer 1's albedo controls of an environment_blend/environment_layer vmat (glTF extras):
+/// Layer 1's albedo controls of an environment_blend/environment_layer/pbr vmat (glTF extras):
 /// [contrast, saturation, brightness, 1], [tint (linear), 1], [world overlay brightness
 /// contrast, darkness contrast, 1 / tiling, strength], and the overlay image (exported at its
 /// game path under the map folder). None for other shaders.
 fn layer_albedo(file: &Path, vmat: &Json) -> Option<([[f32; 4]; 3], Option<PathBuf>)> {
     let shader = vmat["ShaderName"].as_str()?;
-    if shader != "environment_blend.vfx" && shader != "environment_layer.vfx" {
+    if !matches!(
+        shader,
+        "environment_blend.vfx" | "environment_layer.vfx" | "pbr.vfx"
+    ) {
         return None;
     }
     let num = |k: &str, d: f64| vmat["FloatParams"][k].as_f64().unwrap_or(d) as f32;
@@ -184,7 +187,12 @@ fn layer_albedo(file: &Path, vmat: &Json) -> Option<([[f32; 4]; 3], Option<PathB
                 .map_or(d[i], |x| x as f32)
         })
     };
-    let [con, sat, bri, _] = vec("g_vAlbedoContrastSaturationBrightness1", [1.0; 4]);
+    // pbr.vfx's are baked into its compiled colour texture; only the tint is applied at runtime.
+    let [con, sat, bri, _] = if shader == "pbr.vfx" {
+        [1.0; 4]
+    } else {
+        vec("g_vAlbedoContrastSaturationBrightness1", [1.0; 4])
+    };
     // The tint mask is packed into the colour texture's alpha, which the export drops: a
     // constant mask is used as is.
     // shortcut: a textured tint mask counts as all on; export the mask if tinted trim shows wrong.
