@@ -585,10 +585,13 @@ fn explode_beam(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
 /// 0), add self 1 (a gain of 2), alpha blended; pyroclastic's alpha times noise_voronoi's
 /// (at UV scale 3 by 1.5), its rgb through its stepped lookup (alpha-weighted mean 0.335,
 /// sRGB-decoded); its texture alpha kept only above its per-particle alpha reference, field 39
-/// (taken as 1 at birth) times a curve over its life (0.99 -> 0), the renderer's softness 0
-/// (particles.dll: m_flAlphaReferenceSoftness's literal 0, the PS's smoothstep then a step).
+/// (the renderer's softness 0, particles.dll: m_flAlphaReferenceSoftness's literal 0, the PS's
+/// smoothstep then a step). Field 39 has no initializer and its C_OP_SetFloat scales the
+/// initial value (by a curve 0.99 -> 0): taken as 0, so the reference stays 0 and nothing is
+/// cut, as the plates show the sheets whole (banner 196: 2.30 with a default of 1, 1.92 with 0).
 /// shortcut: the textures as shape 12's table of their thresholded mean; field 39's default
-/// (1) not traced; the window term and the fading by size (0.1..0.3) left out.
+/// not traced (taken from the plates); the window term and the fading by size (0.1..0.3) left
+/// out.
 fn explode_streaks(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<Sprite>) {
     const RADIUS: &[Key] = &[
         [0.0, 1.0, 0.4316, 0.4316],
@@ -604,13 +607,6 @@ fn explode_streaks(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<S
         [0.256178, 0.94344, -1.431275, -1.431275],
         [0.561684, 0.31512, -1.379309, -1.379309],
         [0.940173, 0.0, -0.718934, -0.718934],
-        [1.0, 0.0, 0.0, 0.0],
-    ];
-    const REF: &[Key] = &[
-        [0.0, 0.99, 0.0, 0.0],
-        [0.13994, 0.99, -1.052839, -1.052839],
-        [0.71998, 0.231977, -1.344734, -1.344734],
-        [0.876145, 0.0, -0.828429, -0.828429],
         [1.0, 0.0, 0.0, 0.0],
     ];
     const LENGTH: &[Key] = &[
@@ -658,7 +654,8 @@ fn explode_streaks(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<S
             .min(500.0)
             * (age / 0.1).min(1.0);
         let alpha = ((0.7 + 0.3 * h(11)) * curve(ALPHA, x)).clamp(0.0, 1.0);
-        let reference = curve(REF, x).clamp(0.0, 0.99);
+        // Field 39: its default 0 times its curve over life.
+        let reference = 0.0;
         let r = (20.0 + 15.0 * bias(h(12), 0.5 - 0.735 / 2.0)) * curve(RADIUS, x);
         let k = h(13);
         let c = [
