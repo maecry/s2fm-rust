@@ -1518,6 +1518,13 @@ fn probe_irr(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
 @group(0) @binding(23) var ecube: texture_cube_array<f32>;
 // The last mip, which roughness 1 samples (Source2Viewer GetEnvMapLOD: sqrt(rough) * last mip).
 const ENV_LAST_MIP: f32 = 6.0;
+// What no env map covers takes the view's ambient SH (PerViewLightingConstantBufferGpu m1, its
+// luminance m2 in the normalization), which scenesystem builds from light_environment: the sky
+// colour * intensity as its constant band, plus sun and ground-bounce terms that dl_midtown's
+// (brightness 0, skyambientbounce 0) zero. g.sky holds it times SKY.
+// shortcut: the sun/bounce bands are left out; add them for a map whose light_environment has
+// skyambientbounce or a lit sun.
+fn ambient_sh() -> vec3<f32> { return g.sky.rgb / 3.0; }  // 3: SKY
 struct EnvSpec { c: vec3<f32>, norm: f32, acc: f32 }
 // The deferred lighting shader's env map loop: front to back, each map taking smoothstep(its
 // edge fade) of what is left, sampled toward the reflection r box-projected (mixed back to r
@@ -1999,10 +2006,8 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         let rr = max(rough, 0.05);
         let ev = env_spec(i.w, n, rn, rr);
         let km = mix(saturate((rough - 0.2) / 0.1), 0.0, metal);
-        // shortcut: what no env map covers takes the lightmap here; the game fills it with the
-        // view's ambient SH (PerViewLightingConstantBufferGpu m1, m2), not read yet.
-        let sc = mix(ev.c + sl * (1.0 - ev.acc), sl, km);
-        let sn = mix(ev.norm + dot(sl, lum) * (1.0 - ev.acc), dot(sl, lum), km);
+        let sc = mix(ev.c + ambient_sh() * (1.0 - ev.acc), sl, km);
+        let sn = mix(ev.norm + dot(ambient_sh(), lum) * (1.0 - ev.acc), dot(sl, lum), km);
         col = env_light(dal, metal, f0, dot(n, v), rough, irr, sc, sn, ssao) * g.sun.w;
         // S2FM_DEBUG=irr: the lightmap irradiance on white.
         if (g.vig.w > 2.5 && g.vig.w < 3.5) { return vec4<f32>(irr * g.sun.w, 1.0); }
@@ -2016,8 +2021,8 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         let rn = normalize(mix(n, reflect(-v, n), k * (sqrt(k) + rough * rough)));
         let ev = env_spec(i.w, n, rn, max(rough, 0.05));
         let lum = vec3<f32>(0.2125, 0.7154, 0.0721);
-        let sc = ev.c + irr * (1.0 - ev.acc);
-        let sn = ev.norm + dot(irr, lum) * (1.0 - ev.acc);
+        let sc = ev.c + ambient_sh() * (1.0 - ev.acc);
+        let sn = ev.norm + dot(ambient_sh(), lum) * (1.0 - ev.acc);
         col = env_light(dal, metal, f0, dot(n, v), rough, irr, sc, sn, ssao) * g.sun.w;
     } else {
         // Outside every probe volume: sky from above, a darker bounce from below. The map's
