@@ -254,7 +254,7 @@ fn probe_light(meshes: &mut [Mesh], map_dir: &Path) -> Result<(), String> {
     };
     let dir = map_dir.join("lightmaps/probes");
     let slices = std::fs::read_dir(&dir).map_or(0, |d| d.count());
-    if slices == 0 || slices % 6 != 0 {
+    if slices == 0 || !slices.is_multiple_of(6) {
         return Ok(());
     }
     let vols = crate::probes::volumes(&text);

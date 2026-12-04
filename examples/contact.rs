@@ -13,8 +13,15 @@ fn main() -> Result<(), String> {
     let mut sheet = image::RgbImage::new(w * 2, h * (pairs.len() / 2) as u32);
     for (i, path) in pairs.iter().enumerate() {
         let img = image::open(path).map_err(|e| format!("{path}: {e}"))?;
-        let img = img.resize_exact(w, h, image::imageops::FilterType::Triangle).into_rgb8();
-        image::imageops::replace(&mut sheet, &img, (i as u32 % 2 * w) as i64, (i as u32 / 2 * h) as i64);
+        let img = img
+            .resize_exact(w, h, image::imageops::FilterType::Triangle)
+            .into_rgb8();
+        image::imageops::replace(
+            &mut sheet,
+            &img,
+            (i as u32 % 2 * w) as i64,
+            (i as u32 / 2 * h) as i64,
+        );
     }
     sheet.save(out).map_err(|e| format!("{out}: {e}"))
 }

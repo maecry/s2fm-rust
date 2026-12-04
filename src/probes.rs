@@ -96,9 +96,12 @@ pub fn volumes(text: &str) -> Vec<Volume> {
 }
 
 /// The atlas slices a set of volumes needs, loaded: slice index -> (width, RGB texels).
+/// One atlas slice: width and RGB texels.
+type Slice = (usize, Vec<[f32; 3]>);
+
 pub struct Atlas {
     depth: usize,
-    slices: HashMap<usize, (usize, Vec<[f32; 3]>)>,
+    slices: HashMap<usize, Slice>,
 }
 
 impl Atlas {
@@ -114,39 +117,37 @@ impl Atlas {
         want.dedup();
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let loaded: Vec<Result<(usize, (usize, Vec<[f32; 3]>)), String>> =
-            std::thread::scope(|sc| {
-                let jobs: Vec<_> = (0..threads)
-                    .map(|_| {
-                        sc.spawn(|| {
-                            let mut out = Vec::new();
-                            loop {
-                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let Some(&z) = want.get(i) else { break out };
-                                let p =
-                                    dir.join(format!("env_light_probe_volume_atlas_z{z:03}.exr"));
-                                out.push(
-                                    image::open(&p)
-                                        .map(|img| {
-                                            let img = img.into_rgb32f();
+        let loaded: Vec<Result<(usize, Slice), String>> = std::thread::scope(|sc| {
+            let jobs: Vec<_> = (0..threads)
+                .map(|_| {
+                    sc.spawn(|| {
+                        let mut out = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&z) = want.get(i) else { break out };
+                            let p = dir.join(format!("env_light_probe_volume_atlas_z{z:03}.exr"));
+                            out.push(
+                                image::open(&p)
+                                    .map(|img| {
+                                        let img = img.into_rgb32f();
+                                        (
+                                            z,
                                             (
-                                                z,
-                                                (
-                                                    img.width() as usize,
-                                                    img.pixels().map(|p| p.0).collect(),
-                                                ),
-                                            )
-                                        })
-                                        .map_err(|e| format!("{}: {e}", p.display())),
-                                );
-                            }
-                        })
+                                                img.width() as usize,
+                                                img.pixels().map(|p| p.0).collect(),
+                                            ),
+                                        )
+                                    })
+                                    .map_err(|e| format!("{}: {e}", p.display())),
+                            );
+                        }
                     })
-                    .collect();
-                jobs.into_iter()
-                    .flat_map(|j| j.join().unwrap_or_default())
-                    .collect()
-            });
+                })
+                .collect();
+            jobs.into_iter()
+                .flat_map(|j| j.join().unwrap_or_default())
+                .collect()
+        });
         Ok(Atlas {
             depth: layers,
             slices: loaded.into_iter().collect::<Result<_, _>>()?,
@@ -165,9 +166,9 @@ impl Atlas {
     pub fn sample(&self, vols: &[&Volume], p: [f64; 3], n: [f64; 3]) -> Option<[f32; 3]> {
         let (v, g) = vols.iter().find_map(|v| Some((v, v.grid(p)?)))?;
         let mut out = [0.0f32; 3];
-        for k in 0..3 {
-            let face = if n[k] >= 0.0 { k } else { k + 3 };
-            let w = (n[k] * n[k]) as f32;
+        for (k, nk) in n.into_iter().enumerate() {
+            let face = if nk >= 0.0 { k } else { k + 3 };
+            let w = (nk * nk) as f32;
             if w == 0.0 {
                 continue;
             }
@@ -194,7 +195,7 @@ impl Atlas {
 }
 
 /// The volumes whose box (as a sphere around it, for any yaw) touches the box `lo`..`hi`.
-pub fn touching<'a>(vols: &'a [Volume], lo: [f64; 3], hi: [f64; 3]) -> Vec<&'a Volume> {
+pub fn touching(vols: &[Volume], lo: [f64; 3], hi: [f64; 3]) -> Vec<&Volume> {
     vols.iter()
         .filter(|v| {
             let r = (0..3)
