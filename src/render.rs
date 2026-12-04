@@ -24,6 +24,8 @@ enum Alpha {
     Opaque,
     Mask,
     Blend,
+    /// pbr's F_GLASS: see-through, drawn twice (`GLASS` in the shader).
+    Glass,
 }
 
 struct Material {
@@ -50,7 +52,7 @@ struct Material {
 impl Material {
     /// Whether a hero draws this material's outline hull: NPR lit and not blended.
     fn outline(&self) -> bool {
-        self.params[8][0] > 0.5 && self.alpha != Alpha::Blend
+        self.params[8][0] > 0.5 && !matches!(self.alpha, Alpha::Blend | Alpha::Glass)
     }
 }
 
@@ -61,6 +63,11 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
     let alpha = match m["alphaMode"].as_str() {
         Some("BLEND") => Alpha::Blend,
         Some("MASK") => Alpha::Mask,
+        _ if m["extras"]["vmat"]["IntParams"]["F_GLASS"].as_i64() == Some(1)
+            && m["extras"]["vmat"]["ShaderName"].as_str() == Some("pbr.vfx") =>
+        {
+            Alpha::Glass
+        }
         _ => Alpha::Opaque,
     };
     let unlit = m["extensions"].get("KHR_materials_unlit").is_some();
@@ -702,7 +709,7 @@ fn load_file(
 /// Windows take theirs in `windows`.
 /// shortcut: environment_blend writes it too, mixed by its layer weights; not drawn yet.
 fn bloom_amount(vmat: &Json, alpha: Alpha) -> f32 {
-    if alpha == Alpha::Blend {
+    if matches!(alpha, Alpha::Blend | Alpha::Glass) {
         return -1.0;
     }
     let on = vmat["IntParams"]["F_OVERRIDE_BLOOM_AMOUNT"].as_i64() == Some(1);
@@ -1255,6 +1262,9 @@ struct M {
     l1: vec4<f32>, uvt1: vec4<f32>, l2: array<vec4<f32>, 7>, l3: array<vec4<f32>, 7>,
 };
 @group(0) @binding(0) var<uniform> g: G;
+// Glass's passes (pipeline constant): 0 not glass, 1 the scene behind times its transmission,
+// 2 its own light, added.
+override GLASS: u32 = 0u;
 @group(0) @binding(2) var lm_dc: texture_2d<f32>;
 @group(0) @binding(3) var lm_dir: texture_2d<f32>;
 @group(0) @binding(4) var lm_s: sampler;
@@ -1806,7 +1816,9 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     wa = mix(wa, m.emissive.rgb * wa, (1.0 - k12) * saturate(e2));
     wa = mix(wa, m.glow3.rgb * wa, k12 * saturate(e3));
     let wglow = wa * min(mix((1.0 - m1) * e2, e3, k12), 10.0);
-    let diffuse = select(base.rgb, wa, win) * (1.0 - metal);
+    // Glass (GLASS > 0): its diffuse goes through the glass mask (1: TextureGlassMask1's default).
+    let dal = select(base.rgb, wa, win) * select(1.0, 0.0, GLASS != 0u);
+    let diffuse = dal * (1.0 - metal);
     let f0 = mix(vec3<f32>(0.04), base.rgb, metal) * saturate(max(base.r, max(base.g, base.b)) * 25.0);
     let nl = max(dot(n, l), 0.0);
     // The screen AO, on the surface the depth pre-pass drew (not see-through ones in front).
@@ -1853,7 +1865,7 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         // Specular: the same lightmap toward the reflection, bent to the normal as roughness grows.
         let k = saturate(1.0 - rough * rough);
         let rn = normalize(mix(n, reflect(-v, n), k * (sqrt(k) + rough * rough)));
-        col = env_light(select(base.rgb, wa, win), metal, f0, dot(n, v), rough, irr, lm_eval(dc, u, rn), ssao) * g.sun.w;
+        col = env_light(dal, metal, f0, dot(n, v), rough, irr, lm_eval(dc, u, rn), ssao) * g.sun.w;
         // S2FM_DEBUG=irr: the lightmap irradiance on white.
         if (g.vig.w > 2.5 && g.vig.w < 3.5) { return vec4<f32>(irr * g.sun.w, 1.0); }
     } else if (i.probe.x >= 0.0) {
@@ -1861,7 +1873,7 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         // samples them; the vertex's (sampled at load) where no volume holds the pixel.
         let pp = probe_irr(i.w, n);
         let irr = select(i.probe, pp.rgb, pp.w >= 0.0) * ao;
-        col = env_light(select(base.rgb, wa, win), metal, f0, dot(n, v), rough, irr, irr, ssao) * g.sun.w;
+        col = env_light(dal, metal, f0, dot(n, v), rough, irr, irr, ssao) * g.sun.w;
     } else {
         // Outside every probe volume: sky from above, a darker bounce from below. The map's
         // light_environment adds no live light (brightness 0), so there is no sun term.
@@ -1888,6 +1900,24 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     // Opaque surfaces put their bloom amount in the alpha (the G-buffer's target 2 y):
     // saturate(amount * mask * 0.05), the mask pbr's self-illum mask (1 without self-illum), a
     // window's glow E.
+    // pbr's F_GLASS PS: the scene behind shows through, times T = glass * (1 - metal) * E *
+    // min(1, albedo^(1 / n.v)), E the light the specular leaves (env_light's diffuse factor).
+    // shortcut: the background is the pixel behind, not refracted (g_flCloakRefractAmount *
+    // g_flFullyCloakedRefractFactor1, ~0.01 of the screen) nor blurred (9 taps of
+    // g_flCloakBlurAmount, ~0.003); draw them with a frame copy if glass looks too sharp.
+    if (GLASS == 1u) {
+        let nv = saturate(dot(n, v));
+        let r = rough * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+        let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+        let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+        let fe = f0 * ab.x + ab.y;
+        let e1 = 1.0 - (ab.x + ab.y);
+        let t = f0 + (1.0 - f0) / 21.0;
+        let e = 1.0 - (fe + fe * t / (1.0 - t * e1) * e1);
+        let tint = min(vec3<f32>(1.0), pow(max(vec3<f32>(0.01), base.rgb), vec3<f32>(1.0 / max(0.01, nv))));
+        return vec4<f32>((1.0 - metal) * e * tint, 0.0);
+    }
+    if (GLASS == 2u) { return vec4<f32>(col, 0.0); }
     if (m.avg.w < 0.0) { return vec4<f32>(col, base.a); }
     let bmask = select(select(1.0, es.r, m.emissive.w >= 0.0), mix((1.0 - m1) * e2, e3, k12), win);
     return vec4<f32>(col, saturate(m.avg.w * bmask * 0.05));
@@ -2963,7 +2993,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
     let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm16x4, 2 => Snorm16x4, 3 => Float32x2, 4 => Unorm8x4, 5 => Float32x2, 6 => Float16x4, 7 => Float32x2];
     let skin_attrs = wgpu::vertex_attr_array![8 => Float32x4, 9 => Float32x4];
     // Pipelines by (alpha, two-sided, skinned, outline hull).
-    let pipeline = |alpha: Alpha, two_sided: bool, skinned: bool, hull: bool| {
+    let pipeline = |alpha: Alpha, two_sided: bool, skinned: bool, hull: bool, glass: u32| {
         let rest = wgpu::VertexBufferLayout {
             array_stride: PACKED as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -3001,12 +3031,12 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH,
-                depth_write_enabled: Some(alpha != Alpha::Blend),
+                depth_write_enabled: Some(!matches!(alpha, Alpha::Blend | Alpha::Glass)),
                 depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 // Decals and overlays sit on the surface they cover: pull them forward a little
                 // (slope 2: at 1 the SEANCE sign's bulbs, seen at a slant, z-fight its letters).
-                bias: if alpha == Alpha::Blend {
+                bias: if matches!(alpha, Alpha::Blend | Alpha::Glass) {
                     wgpu::DepthBiasState {
                         constant: 4,
                         slope_scale: 2.0,
@@ -3023,13 +3053,37 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[("GLASS", glass as f64)],
+                    ..Default::default()
+                },
                 targets: &[Some(wgpu::ColorTargetState {
                     format: HDR,
-                    blend: (alpha == Alpha::Blend).then_some(wgpu::BlendState {
-                        alpha: KEEP_ALPHA,
-                        ..wgpu::BlendState::ALPHA_BLENDING
-                    }),
+                    blend: match (alpha, glass) {
+                        (Alpha::Blend, _) => Some(wgpu::BlendState {
+                            alpha: KEEP_ALPHA,
+                            ..wgpu::BlendState::ALPHA_BLENDING
+                        }),
+                        // The scene behind, through the glass: dst * T.
+                        (Alpha::Glass, 1) => Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::Zero,
+                                dst_factor: wgpu::BlendFactor::Src,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: KEEP_ALPHA,
+                        }),
+                        // The glass's own light on top.
+                        (Alpha::Glass, _) => Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: KEEP_ALPHA,
+                        }),
+                        _ => None,
+                    },
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -3037,6 +3091,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             cache: None,
         })
     };
+    let glass = |m: &Material| u32::from(m.alpha == Alpha::Glass);
     let mut pipes = HashMap::new();
     for mesh in &meshes {
         let skinned = !mesh.skin.is_empty();
@@ -3044,11 +3099,16 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             let m = &mats[dr.0];
             pipes
                 .entry((m.alpha as u8, m.two_sided, skinned, false))
-                .or_insert_with(|| pipeline(m.alpha, m.two_sided, skinned, false));
+                .or_insert_with(|| pipeline(m.alpha, m.two_sided, skinned, false, 2 * glass(m)));
+            if m.alpha == Alpha::Glass {
+                pipes
+                    .entry((GLASS_MUL, m.two_sided, skinned, false))
+                    .or_insert_with(|| pipeline(m.alpha, m.two_sided, skinned, false, 1));
+            }
             if skinned && m.outline() {
                 pipes
                     .entry((m.alpha as u8, false, true, true))
-                    .or_insert_with(|| pipeline(m.alpha, false, true, true));
+                    .or_insert_with(|| pipeline(m.alpha, false, true, true, 0));
             }
         }
     }
@@ -3821,7 +3881,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                             let dist = (0..3)
                                 .map(|i| (dr.3[i] as f64 - cam.position[i]).powi(2))
                                 .sum::<f64>();
-                            let key = if a == Alpha::Blend {
+                            let key = if matches!(a, Alpha::Blend | Alpha::Glass) {
                                 1e30 - dist
                             } else {
                                 a as u8 as f64
@@ -3846,6 +3906,15 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                             gpu_meshes[mi].1.slice(..),
                             wgpu::IndexFormat::Uint32,
                         );
+                        if m.alpha == Alpha::Glass {
+                            pass.set_pipeline(
+                                &pipes[&(GLASS_MUL, m.two_sided, sk.is_some(), false)],
+                            );
+                            pass.draw_indexed(first..first + count, 0, 0..1);
+                            pass.set_pipeline(
+                                &pipes[&(m.alpha as u8, m.two_sided, sk.is_some(), false)],
+                            );
+                        }
                         pass.draw_indexed(first..first + count, 0, 0..1);
                         if sk.is_some() && m.outline() {
                             pass.set_pipeline(&pipes[&(m.alpha as u8, false, true, true)]);
@@ -3977,6 +4046,10 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
 
 /// Light scale: lights.json colours are 0..1; these bring them to the tone curve's range.
 /// shortcut: hand-tuned against SFM plates; step 4 replaces them with the baked lightmap.
+/// The pipeline key (in place of the alpha mode) of glass's first pass, which multiplies the
+/// scene behind by its transmission.
+const GLASS_MUL: u8 = 9;
+
 /// Blending that leaves the target's alpha, the opaque surface's bloom amount, as it was:
 /// translucent passes do not write the G-buffer.
 const KEEP_ALPHA: wgpu::BlendComponent = wgpu::BlendComponent {
