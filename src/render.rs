@@ -773,8 +773,9 @@ fn look(path: &Path) -> Look {
             n(&t["ToeStrength"], 0.2),
             n(&t["ToeNum"], 0.01),
             n(&t["ToeDenom"], 0.3),
-            n(&t["WhitePoint"], 11.2),
-            n(&t["ExposureBias"], 0.0),
+            // In stops: materialsystem2 hands the shader 2^WhitePoint and 2^ExposureBias.
+            n(&t["WhitePoint"], 3.485).exp2(),
+            n(&t["ExposureBias"], 0.0).exp2(),
         ],
         bloom: [
             n(&j["bloom"]["strength"], 0.0),
@@ -895,11 +896,12 @@ struct VO {
 @group(0) @binding(13) var ao_in: texture_2d<f32>;
 
 // Deadlock's SSAO is XeGTAO (Intel, MIT; shaders/vfx/xegtao, CXeGTAORenderer in client.dll),
-// its depth prefilter showing the stock constants: radius multiplier 1.457, falloff 0.615.
-// shortcut: the effect radius is set in client.dll code, not found; 30 units (materials/dev/
-// ssao.vmat's sample radius) stands in. Depth-made normals, 8 slices x 4 steps with per-pixel
-// noise and a depth-aware blur in place of its Hilbert noise and edge denoiser.
-const AO_RADIUS: f32 = 30.0;
+// with the settings client.dll gives it (CXeGTAORenderer's constructor, r_citadel_ssao_quality 3 =
+// High): radius 64 (its table 32/48/64/128), multiplier 1.457, falloff 0.615, sample power 2,
+// thin occluder compensation 0.5, final power 1 (a scene attribute, 1 unless set).
+// shortcut: depth-made normals, 8 slices x 4 steps with per-pixel noise and a depth-aware blur
+// in place of its 3 x 3 with Hilbert noise and 3 edge-aware denoise passes.
+const AO_RADIUS: f32 = 64.0;
 const AO_SLICES: i32 = 8;
 const AO_STEPS: i32 = 4;
 // The view-space position (x right, y up, z forward, inches) at pixel `ip`.
@@ -956,8 +958,9 @@ fn view_at(ip: vec2<i32>) -> vec3<f32> {
             let d0 = view_at(ip + off) - p;
             let d1 = view_at(ip - off) - p;
             let l0 = length(d0); let l1 = length(d1);
-            let w0 = saturate(l0 * falloff_mul + falloff_add);
-            let w1 = saturate(l1 * falloff_mul + falloff_add);
+            // Thin occluder compensation 0.5: depth counts 1.5x toward the falloff.
+            let w0 = saturate(length(d0 * vec3<f32>(1.0, 1.0, 1.5)) * falloff_mul + falloff_add);
+            let w1 = saturate(length(d1 * vec3<f32>(1.0, 1.0, 1.5)) * falloff_mul + falloff_add);
             hc0 = max(hc0, mix(low0, dot(d0 / max(l0, 1e-5), v), w0));
             hc1 = max(hc1, mix(low1, dot(d1 / max(l1, 1e-5), v), w1));
         }
@@ -967,7 +970,7 @@ fn view_at(ip: vec2<i32>) -> vec3<f32> {
         let arc1 = (cos_n + 2.0 * h1 * sin(an) - cos(2.0 * h1 - an)) / 4.0;
         vis += mix(pn_len, 1.0, 0.05) * (arc0 + arc1);
     }
-    vis = max(pow(saturate(vis / f32(AO_SLICES)), 2.2), 0.03);
+    vis = max(saturate(vis / f32(AO_SLICES)), 0.03);
     return vec4<f32>(vis);
 }
 // 4x4 average over neighbours at about the same depth (the noise repeats over a few pixels).
@@ -1087,7 +1090,9 @@ fn at_luminance(c: vec3<f32>, avg: vec3<f32>, lum: f32) -> vec3<f32> {
 fn npr_light(albedo: vec3<f32>, metal: f32, rough: f32, n: vec3<f32>, v: vec3<f32>, ao: f32,
              actor: f32, tcol: vec3<f32>, nospec: bool, occ: f32, ssao: f32) -> vec3<f32> {
     let a = u32(actor) * 6u;
-    let exposure = g.curve1.w;
+    // The view's auto exposure (PerViewConstantBuffer, without the post-process bias): the map's
+    // post_processing_volumes fix it at 2^0.
+    let exposure = 1.0;
     // As client.dll sets g_vNPRPrimaryLightDirection: straight up, leaning 0.35 (the camera
     // weight) toward the camera, horizontally.
     let h = normalize(vec3<f32>(-g.fog_range.zw, 1e-8));
@@ -1397,7 +1402,7 @@ struct SO {
 }
 
 @fragment fn fs_tone(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    // citadel post_process.vfx: (x * ExposureBias (a plain scale, not stops) + bloom * strength)
+    // citadel post_process.vfx: (x * 2^ExposureBias + bloom * strength)
     // * 2.8, clamped at the white point, then Hable.
     let w = vec3<f32>(g.curve1.z);
     let b = textureSampleLevel(bloom, bloom_s, p.xy / vec2<f32>(textureDimensions(hdr)), 0.0).rgb;
