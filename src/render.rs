@@ -860,7 +860,9 @@ fn decode_all(paths: &[(PathBuf, u32)]) -> HashMap<PathBuf, Option<Mips>> {
     })
 }
 
-/// The map's light_environment and tone curve (tools/deadlock/map_lights.py), in Source axes. No
+/// The map's light_environment, tone curve and vignette (tools/deadlock/map_lights.py; the
+/// vignette from the compiled vpost's m_vignetteParams, which Source2Viewer's decompiled vpost
+/// leaves out), in Source axes. No
 /// fog: SFM's frames show none of the map's env_cubemap_fog (its colour would lift far buildings
 /// toward the sky; SFM's stay as dark as an unfogged render).
 struct Look {
@@ -873,6 +875,10 @@ struct Look {
     curve: [f32; 8],
     /// The vpost's bloom: strength, threshold.
     bloom: [f32; 2],
+    /// The vpost's vignette as post_process.vfx takes it (D_VIGNETTE): the darkened area's scale
+    /// (1 + strength; 1 without one), the radius, the feather (doubled, as Source2Viewer's
+    /// renderer passes it) and the superellipse exponent (1 / lerp(1/8, 1/2, roundness)).
+    vignette: [f32; 4],
 }
 
 fn look(path: &Path) -> Look {
@@ -906,6 +912,17 @@ fn look(path: &Path) -> Look {
             n(&j["bloom"]["strength"], 0.0),
             n(&j["bloom"]["threshold"], 1.0),
         ],
+        vignette: {
+            let v = &j["vignette"];
+            let strength = n(&v["strength"], 0.0).min(0.0);
+            let round = n(&v["roundness"], 1.0).clamp(0.0, 1.0);
+            [
+                1.0 + strength,
+                n(&v["radius"], 1.0),
+                n(&v["feather"], 0.0) * 2.0,
+                1.0 / (0.125 + (0.5 - 0.125) * round),
+            ]
+        },
     }
 }
 
@@ -974,8 +991,8 @@ struct G {
     sun_dir: vec4<f32>,
     sun: vec4<f32>,
     sky: vec4<f32>,
-    fog: vec4<f32>,         // w: the S2FM_DEBUG mode
-    fog_range: vec4<f32>,   // zw: camera forward xy
+    vig: vec4<f32>,         // vignette scale, radius, feather; w: the S2FM_DEBUG mode
+    vig2: vec4<f32>,        // x: vignette exponent; zw: camera forward xy
     curve0: vec4<f32>,
     curve1: vec4<f32>,
     lm: vec4<f32>,          // atlas uv of the lightmap cut's corner, 1 / its size (0: none)
@@ -1221,7 +1238,7 @@ fn npr_light(albedo: vec3<f32>, metal: f32, rough: f32, n: vec3<f32>, v: vec3<f3
     let exposure = 1.0;
     // As client.dll sets g_vNPRPrimaryLightDirection: straight up, leaning 0.35 (the camera
     // weight) toward the camera, horizontally.
-    let h = normalize(vec3<f32>(-g.fog_range.zw, 1e-8));
+    let h = normalize(vec3<f32>(-g.vig2.zw, 1e-8));
     let l = normalize(mix(vec3<f32>(0.0, 0.0, 1.0), h, 0.35));
     // g_vNPRDfaoInfluenceRange [0.4 1]: the screen AO darkens the step at most to 0.4.
     let step_ao = min(ao, saturate(ssao) * 0.6 + 0.4);
@@ -1396,12 +1413,12 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     }
     // S2FM_DEBUG=mat: the material index (rim.y), 4 bits in each of r, g, b (steps of 17/255,
     // to survive the JPEG), untouched by the tone map; the run also prints every material's index.
-    if (g.fog.w > 4.5) {
+    if (g.vig.w > 4.5) {
         let k = u32(m.rim.y);
         return vec4<f32>(vec3<f32>(vec3<u32>(k & 15u, (k >> 4u) & 15u, (k >> 8u) & 15u)) * 17.0 / 255.0, 1.0);
     }
     // S2FM_DEBUG=ao: the screen AO.
-    if (g.fog.w > 3.5) { return vec4<f32>(vec3<f32>(ssao), 1.0); }
+    if (g.vig.w > 3.5) { return vec4<f32>(vec3<f32>(ssao), 1.0); }
     var col: vec3<f32>;
     if (m.npr.x > 0.5 && i.actor >= 0.0 && cubes[u32(i.actor) * 6u].x >= 0.0) {
         // The rim's depth test (pbr.vfx): the scene 0.5 units out along the normal (tilted up)
@@ -1432,7 +1449,7 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         let rn = normalize(mix(n, reflect(-v, n), k * (sqrt(k) + rough * rough)));
         col = env_light(select(base.rgb, wa, win), metal, f0, dot(n, v), rough, irr, lm_eval(dc, u, rn), ssao) * g.sun.w;
         // S2FM_DEBUG=irr: the lightmap irradiance on white.
-        if (g.fog.w > 2.5 && g.fog.w < 3.5) { return vec4<f32>(irr * g.sun.w, 1.0); }
+        if (g.vig.w > 2.5 && g.vig.w < 3.5) { return vec4<f32>(irr * g.sun.w, 1.0); }
     } else if (i.probe.x >= 0.0) {
         // Baked probe irradiance (per vertex, from the map's light probe volumes).
         let irr = i.probe * ao;
@@ -1454,12 +1471,12 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         // environment_simple's self-illum: G-buffer saturate(z * 0.1), lit as albedo * it * 10.
         col += emit + select(vec3<f32>(0.0), base.rgb * saturate(i.c.a * 0.1) * 10.0, simple);
     }
-    if (g.fog.w > 1.5 && g.fog.w < 2.5) {
+    if (g.vig.w > 1.5 && g.vig.w < 2.5) {
         // S2FM_DEBUG=light: emitted light only, windows red, other emissives green.
         if (win) { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }
         return vec4<f32>(0.0, min(max(emit.r, max(emit.g, emit.b)), 1.0), 0.0, 1.0);
     }
-    if (g.fog.w > 0.5) {
+    if (g.vig.w > 0.5) {
         // S2FM_DEBUG=paths: which baked light each surface uses.
         var tint = vec3<f32>(1.0, 0.0, 0.0);
         if (i.lm.x >= 0.0) { tint = vec3<f32>(0.0, 1.0, 0.0); } else if (i.probe.x >= 0.0) { tint = vec3<f32>(0.0, 0.3, 1.0); }
@@ -1638,9 +1655,18 @@ struct SO {
     // * 2.8, clamped at the white point, then Hable.
     let w = vec3<f32>(g.curve1.z);
     let b = textureSampleLevel(bloom, bloom_s, p.xy / vec2<f32>(textureDimensions(hdr)), 0.0).rgb;
-    if (g.fog.w > 4.5) { return vec4<f32>(textureLoad(hdr, vec2<i32>(p.xy), 0).rgb, 1.0); }
+    if (g.vig.w > 4.5) { return vec4<f32>(textureLoad(hdr, vec2<i32>(p.xy), 0).rgb, 1.0); }
     let e = max(textureLoad(hdr, vec2<i32>(p.xy), 0).rgb, vec3<f32>(0.0)) * g.curve1.w;
-    let x = min((e + b * BLOOM_STRENGTH) * 2.8, w);
+    // The vignette (D_VIGNETTE): clear inside the radius (a superellipse norm of the offset from
+    // the centre, -1..1 per axis), scaled by vig.x past radius + feather.
+    let d = max(abs(p.xy / vec2<f32>(textureDimensions(hdr)) * 2.0 - 1.0), vec2<f32>(1e-6));
+    let r0 = g.vig.y;
+    let r1 = g.vig.y + g.vig.z;
+    let q0 = pow(r0 * d, vec2<f32>(g.vig2.x));
+    let q1 = pow(r1 * d, vec2<f32>(g.vig2.x));
+    let clear = 1.0 - smoothstep(r0 * r0 * pow(q0.x + q0.y, -1.0 / g.vig2.x),
+                                 r1 * r1 * pow(q1.x + q1.y, -1.0 / g.vig2.x), 1.0);
+    let x = min((e + b * BLOOM_STRENGTH) * mix(g.vig.x, 1.0, clear) * 2.8, w);
     return vec4<f32>(clamp(hable(x) / hable(w), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 "#;
@@ -3200,10 +3226,10 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 g.push(BAKED);
                 g.extend(look.sky.map(|c| c * SKY));
                 g.push(if has_sky { 1.0 } else { 0.0 });
-                g.extend([0.0; 3]);
+                g.extend(&look.vignette[..3]);
                 g.push(debug);
                 let fwd = crate::bake::rotate(cam.orientation, [1.0, 0.0, 0.0]);
-                g.extend([0.0, 0.0, fwd[0] as f32, fwd[1] as f32]);
+                g.extend([look.vignette[3], 0.0, fwd[0] as f32, fwd[1] as f32]);
                 g.extend(look.curve);
                 g.extend(lm_uniform);
                 gpu.queue.write_buffer(&gbuf, 0, bytes(&g));
