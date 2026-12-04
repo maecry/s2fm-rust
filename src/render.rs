@@ -2315,6 +2315,11 @@ struct SO {
         if (length(r) < 1e-4) { r = vec3<f32>(1.0, 0.0, 0.0); }
         r = normalize(r);
         w = p + (r * q.x + cross(r, e) * q.y) * size;
+    } else if (c.a > 6.5) {
+        // A rope strip along the axis, facing the camera around it, no end caps.
+        var side = cross(axis.xyz, e);
+        if (length(side) < 1e-4) { side = cross(axis.xyz, vec3<f32>(0.0, 0.0, 1.0)); }
+        w = p + axis.xyz * q.x * axis.w + normalize(side) * q.y * size;
     } else if (c.a > 5.5) {
         // An upright rope strip facing the camera, no end caps, fading out as its width on
         // screen (a fraction of the screen's height) grows from axis.x to axis.y.
@@ -2341,6 +2346,14 @@ struct SO {
     return o;
 }
 @fragment fn fs_sprite(i: SO) -> @location(0) vec4<f32> {
+    if (i.c.a > 6.5) {
+        // The rat swarm ring's rope: across it its gradient (black at 0.067, white over
+        // 0.349..0.651, black at 0.946) times beam_generic_7's alpha.
+        let u = i.q.y * 0.5 + 0.5;
+        let k = saturate((u - 0.067) / 0.282) * saturate((0.946 - u) / 0.295)
+            * smoothstep(0.0, 1.0, 1.0 - abs(2.0 * u - 1.0));
+        return vec4<f32>(i.c.rgb * k, 0.0);
+    }
     if (i.c.a > 5.5) {
         // A rope strip: across it the ropes' gradient (black, white over 0.25..0.78, black) in
         // colour times beam_generic_7's alpha (0 at the edges, 1 in the middle), U (0 on the

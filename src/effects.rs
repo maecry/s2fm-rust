@@ -28,6 +28,8 @@ pub enum Kind {
     /// An area held while it emits: a puddle on the ground at control point 0 and a beam of
     /// light over it.
     Aura,
+    /// The Rat King's rat swarm debuff, held while it emits: its glowing ring (`swarm_ring`).
+    Swarm,
 }
 
 /// The look a particle system file gets, None for those not drawn.
@@ -37,7 +39,9 @@ pub fn kind(file: &str) -> Option<Kind> {
     if has("smoke") {
         return None;
     }
-    Some(if has("_aura") && !has("aura_buff") {
+    Some(if name == "ratking_ratswarm_debuff.vpcf" {
+        Kind::Swarm
+    } else if has("_aura") && !has("aura_buff") {
         Kind::Aura
     } else if has("ground_dark") || has("scorch") {
         Kind::Scorch
@@ -84,7 +88,7 @@ fn lifetime(k: Kind) -> f64 {
         Kind::Impact => 0.2,
         Kind::Ring => 0.35,
         Kind::Scorch => 6.0,
-        Kind::Projectile | Kind::Aura => 0.0,
+        Kind::Projectile | Kind::Aura | Kind::Swarm => 0.0,
     }
 }
 
@@ -340,10 +344,72 @@ impl Rope {
     }
 }
 
+/// ratking_ratswarm_debuff.vpcf's ring, its glowing C_OP_RenderRopes (add self 1, overbright
+/// 2, colour [118 90 61]): 40 particles 6 above control point 0 on a C_INIT_RingWave of 30 per
+/// orbit, radius 20 -> 45 as control point 3's x (the stacks) goes 0 -> 5, rope radius that x
+/// through a curve (C_OP_SetFloat), alpha a curve over particle number times one over the
+/// collection age.
+/// shortcut: the dark rope under it, the dust, rat models and UV distortion left out, the
+/// voronoi texture taken as its mean; the ring starts on +x (its control point 5 orientation
+/// not read); eight straight strips a span.
+fn swarm_ring(p0: [f32; 3], stacks: f32, age: f32, out: &mut Vec<Sprite>) {
+    const WIDTH: &[Key] = &[
+        [0.0, 2.0, 3.612547, 3.612547],
+        [1.046752, 5.78144, 4.36644, 4.36644],
+        [4.122352, 20.0, 3.596678, 3.596678],
+        [5.0, 20.0, -0.214032, -0.214032],
+    ];
+    const ALONG: &[Key] = &[
+        [0.0, 0.0, 9.321075, 9.321075],
+        [0.107284, 1.0, 1.117252, 1.117252],
+        [0.895053, 1.0, -1.120177, -1.120177],
+        [1.0, 0.0, -9.528627, -9.528627],
+    ];
+    const AGE: &[Key] = &[
+        [0.0, 0.0, 14.25151, 14.25151],
+        [0.070168, 1.0, 2.319797, 2.319797],
+        [0.431072, 1.0, 0.0, 0.0],
+        [0.787175, 1.0, 0.0, 0.0],
+        [1.0, 1.0, -0.071344, -0.071344],
+    ];
+    let r = 20.0 + 25.0 * (stacks / 5.0).clamp(0.0, 1.0);
+    let w = curve(WIDTH, stacks);
+    // Overbright 2 times the voronoi texture through its colour lookup, 0.315 on average
+    // (linear).
+    let k = 2.0 * 0.315 * curve(AGE, age);
+    let c = [118.0f32, 90.0, 61.0].map(|c| crate::vmat::srgb_to_linear(c / 255.0) * k);
+    let at = |i: f32| {
+        let a = i / 30.0 * std::f32::consts::TAU;
+        [p0[0] + r * a.cos(), p0[1] + r * a.sin(), p0[2] + 6.0]
+    };
+    for j in 0..39 * 8 {
+        let i = j as f32 / 8.0;
+        let (a, b) = (at(i), at(i + 0.125));
+        let (a0, a1) = (
+            curve(ALONG, i.floor() / 39.0),
+            curve(ALONG, (i.floor() + 1.0) / 39.0),
+        );
+        let al = a0 + (a1 - a0) * (i.fract() + 0.0625);
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        out.push(Sprite {
+            pos: [
+                (a[0] + b[0]) / 2.0,
+                (a[1] + b[1]) / 2.0,
+                (a[2] + b[2]) / 2.0,
+            ],
+            size: w,
+            colour: [c[0] * al, c[1] * al, c[2] * al, 7.0],
+            axis: [d[0] / len, d[1] / len, d[2] / len, len / 2.0],
+        });
+    }
+}
+
 /// One sprite: centre (inches), size (inches), colour (linear HDR, a = shape: 0 soft disc,
 /// 1 streak along `axis`, 2 ring on the ground, 3 dark ground mark, 4 glowing square card,
 /// 6 an upright rope strip: half length `axis.w`, half width `size`, fading out as its
-/// width on screen goes from `axis.x` to `axis.y` of the screen's height), axis (xyz; w: a streak's half
+/// width on screen goes from `axis.x` to `axis.y` of the screen's height), 7 a rope strip
+/// along `axis.xyz`: half length `axis.w`, half width `size`), axis (xyz; w: a streak's half
 /// length, a mark's opacity).
 #[derive(Clone, Copy, Debug)]
 pub struct Sprite {
@@ -551,6 +617,13 @@ impl System {
                             axis: [0.0, 0.0, 1.0, beam as f32],
                         });
                     }
+                }
+                Kind::Swarm => {
+                    if stop.is_some_and(|s| t > s) {
+                        continue;
+                    }
+                    let stacks = self.point(doc, ch, 3, t).map_or(1.0, |c| c[0] as f32);
+                    swarm_ring(f(p0), stacks, age as f32, out);
                 }
                 Kind::Projectile => {
                     if stop.is_some_and(|s| t > s) {
