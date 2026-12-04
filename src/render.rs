@@ -620,8 +620,8 @@ fn probe_light(
 /// of dl_midtown (gain 6 matched, 3 was too dark); derive it from the shader if another map is off.
 const WINDOW_GLOW: f32 = 6.0;
 
-/// Gives the window materials (vmats decompiled anywhere under the map folder `dir`) their
-/// layers; see vmat.rs.
+/// Gives the materials whose vmats were decompiled anywhere under the map folder `dir` what the
+/// glTF export leaves out: windows their layers, decals their glow; see vmat.rs.
 fn windows(mats: &mut [Material], dir: &Path) {
     let vmats = crate::vmat::index(dir);
     for m in mats {
@@ -629,6 +629,13 @@ fn windows(mats: &mut [Material], dir: &Path) {
             continue;
         };
         let kv = crate::vmat::parse(&std::fs::read_to_string(p).unwrap_or_default());
+        if let Some(g) = crate::vmat::overlay_glow(&kv) {
+            if m.images[3].is_none() {
+                m.images[3] = g.mask.map(|t| dir.join(t));
+                m.params[1] = [g.emit[0], g.emit[1], g.emit[2], g.albedo];
+            }
+            continue;
+        }
         let Some(w) = crate::vmat::window(&kv) else {
             continue;
         };
@@ -2349,11 +2356,12 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 depth_write_enabled: Some(alpha != Alpha::Blend),
                 depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
-                // Decals and overlays sit on the surface they cover: pull them forward a little.
+                // Decals and overlays sit on the surface they cover: pull them forward a little
+                // (slope 2: at 1 the SEANCE sign's bulbs, seen at a slant, z-fight its letters).
                 bias: if alpha == Alpha::Blend {
                     wgpu::DepthBiasState {
                         constant: 4,
-                        slope_scale: 1.0,
+                        slope_scale: 2.0,
                         clamp: 0.0,
                     }
                 } else {

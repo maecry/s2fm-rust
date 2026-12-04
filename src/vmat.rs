@@ -9,14 +9,17 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// The `"key" "value"` pairs of a decompiled vmat (nested blocks are flattened).
+/// The `"key" "value"` pairs of a decompiled vmat (nested blocks are flattened; the first of a
+/// repeated key wins, so a later dynamic-expression block does not hide the value).
 pub fn parse(text: &str) -> HashMap<String, String> {
-    text.lines()
-        .filter_map(|l| {
-            let mut q = l.split('"').skip(1).step_by(2);
-            Some((q.next()?.to_string(), q.next()?.to_string()))
-        })
-        .collect()
+    let mut out = HashMap::new();
+    for l in text.lines() {
+        let mut q = l.split('"').skip(1).step_by(2);
+        if let (Some(k), Some(v)) = (q.next(), q.next()) {
+            out.entry(k.to_string()).or_insert_with(|| v.to_string());
+        }
+    }
+    out
 }
 
 /// Every `.vmat` under `dir`, by file stem (the material name the glTF export uses).
@@ -77,6 +80,43 @@ pub fn window(kv: &HashMap<String, String>) -> Option<Window> {
             f("g_fVertexColorStrength3", 0.0),
         ],
         vcol2: f("g_fVertexColorStrength2", 0.0),
+    })
+}
+
+/// A decal's glow (citadel_overlay.vfx, whose mask the map's glTF export drops).
+pub struct Glow {
+    /// The self-illum mask image (relative to the export root); None: a constant, folded into
+    /// `emit`.
+    pub mask: Option<String>,
+    /// Emitted light per unit of mask (linear), before the albedo.
+    pub emit: [f32; 3],
+    /// g_flSelfIllumAlbedoFactor: how far the emitted tint is taken toward the albedo.
+    pub albedo: f32,
+}
+
+/// citadel_overlay's self-illum, None for other shaders or none: the decal writes
+/// saturate(mask * g_flSelfIllumScale / 10) to the G-buffer, which deferred lighting emits as
+/// albedo * 10 * that, the albedo there being g_vSelfIllumTint (sRGB) times
+/// mix(1, albedo, g_flSelfIllumAlbedoFactor) where the mask is set.
+/// shortcut: exact where the mask is 0 or 1 (it is, in dl_midtown's glowing decals).
+pub fn overlay_glow(kv: &HashMap<String, String>) -> Option<Glow> {
+    if kv.get("shader")? != "citadel_overlay.vfx" {
+        return None;
+    }
+    let f = |k: &str, d: f32| floats(kv.get(k)).first().copied().unwrap_or(d);
+    let (mask, k) = match kv.get("TextureSelfIllumMask") {
+        Some(v) if !v.starts_with('[') => (Some(v.clone()), 1.0),
+        v => (None, floats(v).first().copied().unwrap_or(0.0)),
+    };
+    let scale = (k * f("g_flSelfIllumScale", 0.0)).min(10.0);
+    if scale <= 0.0 {
+        return None;
+    }
+    let t = floats(kv.get("g_vSelfIllumTint"));
+    Some(Glow {
+        mask,
+        emit: std::array::from_fn(|i| srgb_to_linear(t.get(i).copied().unwrap_or(1.0)) * scale),
+        albedo: f("g_flSelfIllumAlbedoFactor", 1.0),
     })
 }
 
@@ -174,6 +214,28 @@ mod tests {
         \t\"g_bLayer2UseSecondaryUV\"\t\"1\"\n\t\"g_flEmissiveLevel2\"\t\"0.5\"\n\
         \t\"g_vEmissiveTint2\"\t\"[1.0 0.5 0.25 0.0]\"\n\t\"TextureMask2\"\t\"[1.0 1.0 1.0 0.0]\"\n\
         \t\"TextureColor2\"\t\"[0.5 0.5 0.5 0.0]\"\n\t\"TextureSelfIllumMask2\"\t\"[0.0 0.0 0.0 0.0]\"\n}\n";
+
+    #[test]
+    fn overlay_glow_is_tint_times_scale_through_its_mask() {
+        let kv = |mask: &str| {
+            super::parse(&format!(
+                "\"shader\" \"citadel_overlay.vfx\"
+\"g_flSelfIllumScale\" \"3.0\"
+                 \"g_vSelfIllumTint\" \"[1.0 0.0 0.0 0.0]\"
+\"TextureSelfIllumMask\" \"{mask}\"
+                 \"g_flSelfIllumScale\" \"return $SELFILLUM;\""
+            ))
+        };
+        let g = super::overlay_glow(&kv("m.png")).unwrap();
+        assert_eq!(
+            (g.mask.as_deref(), g.emit, g.albedo),
+            (Some("m.png"), [3.0, 0.0, 0.0], 1.0)
+        );
+        let g = super::overlay_glow(&kv("[1.0 1.0 1.0 0.0]")).unwrap();
+        assert_eq!((g.mask, g.emit), (None, [3.0, 0.0, 0.0]));
+        assert!(super::overlay_glow(&kv("[0.0 0.0 0.0 0.0]")).is_none());
+        assert!(super::overlay_glow(&super::parse(VMAT)).is_none());
+    }
 
     #[test]
     fn reads_window_glow() {
