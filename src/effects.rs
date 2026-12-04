@@ -570,6 +570,116 @@ fn explode_beam(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
     ROPE.strips(p0, x, tint, out);
 }
 
+/// ratking_standard_bearer_explode_streak_water.vpcf (a child of the banner's explosion): 20
+/// particles at once in a flat disc of radius 0..0.3 times control point 1's x (`size`), offset
+/// [-5 -5 -20]..[5 5 -50], thrown out at 60..120 and up at 50..100 plus 20..40 (its velocity
+/// noise's z), Verlet with drag 0.04, no gravity; living 0.25..1 s (biased, -0.565); radius
+/// 20..35 (biased, -0.735) times a curve over its life (1 -> 2); alpha 0.7..1 times one; colour
+/// random [248 238 228]..[227 222 212] fading to [183 160 121] over its life. C_OP_RenderTrails:
+/// length its speed times 0.5..1 (biased, -0.705) times a curve over its life (1 -> 8 -> 1),
+/// at most 500, grown in over 0.1 s, shifted forward 0.75 of it; unlit (self-illum 1, diffuse
+/// 0), add self 1 (a gain of 2), alpha blended; pyroclastic's alpha times noise_voronoi's
+/// (at UV scale 3 by 1.5), its rgb through its stepped lookup (alpha-weighted mean 0.335,
+/// sRGB-decoded); its texture alpha kept only above its per-particle alpha reference, field 39
+/// (taken as 1 at birth) times a curve over its life (0.99 -> 0), the renderer's softness 0
+/// (particles.dll: m_flAlphaReferenceSoftness's literal 0, the PS's smoothstep then a step).
+/// shortcut: the textures as shape 12's table of their thresholded mean; field 39's default
+/// (1) not traced; the window term, the fading by size (0.1..0.3) and the biases' exact form
+/// (Schlick's, as `swarm_rats`) left out.
+fn explode_streaks(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<Sprite>) {
+    const RADIUS: &[Key] = &[
+        [0.0, 1.0, 0.4316, 0.4316],
+        [0.243373, 1.10504, 1.494, 1.494],
+        [0.502972, 1.75144, 1.758077, 1.758077],
+        [0.75243, 2.0, 0.662472, 0.662472],
+        [0.878173, 2.0, 0.0, 0.0],
+        [1.0, 2.0, 0.0, 0.0],
+    ];
+    const ALPHA: &[Key] = &[
+        [0.0, 0.0, 12.023036, 12.023036],
+        [0.083174, 1.0, 3.682749, 3.682749],
+        [0.256178, 0.94344, -1.431275, -1.431275],
+        [0.561684, 0.31512, -1.379309, -1.379309],
+        [0.940173, 0.0, -0.718934, -0.718934],
+        [1.0, 0.0, 0.0, 0.0],
+    ];
+    const REF: &[Key] = &[
+        [0.0, 0.99, 0.0, 0.0],
+        [0.13994, 0.99, -1.052839, -1.052839],
+        [0.71998, 0.231977, -1.344734, -1.344734],
+        [0.876145, 0.0, -0.828429, -0.828429],
+        [1.0, 0.0, 0.0, 0.0],
+    ];
+    const LENGTH: &[Key] = &[
+        [0.0, 1.0, 21.954382, 21.954382],
+        [0.190643, 5.18544, 15.20478, 15.20478],
+        [0.460382, 8.0, 6.484921, 6.484921],
+        [0.624659, 8.0, -18.487242, -18.487242],
+        [0.768655, 2.30088, -30.012909, -30.012909],
+        [0.857892, 1.0, -14.577816, -14.577816],
+    ];
+    let dt = 1.0 / 30.0;
+    let lin = |c: f32| crate::vmat::srgb_to_linear(c / 255.0);
+    for n in 0..20u32 {
+        let h = |k: u32| hash(seed ^ n.wrapping_mul(0x9e37_79b9) ^ k.wrapping_mul(0x27d4_eb2f));
+        let life = 0.25 + 0.75 * bias(h(1), 0.5 - 0.565 / 2.0);
+        if age >= life {
+            continue;
+        }
+        let x = age / life;
+        let a = h(2) * std::f32::consts::TAU;
+        let dir = [a.cos(), a.sin()];
+        let d = 0.3 * size * h(3);
+        let mut p = [
+            d * dir[0] - 5.0 + 10.0 * h(4),
+            d * dir[1] - 5.0 + 10.0 * h(5),
+            -20.0 - 30.0 * h(6),
+        ];
+        let v = 60.0 + 60.0 * h(7);
+        let up = 50.0 + 50.0 * h(8) + 20.0 + 20.0 * h(9);
+        let mut m = [dir[0] * v * dt, dir[1] * v * dt, up * dt];
+        let mut left = age;
+        while left > 0.0 {
+            let step = left.min(dt);
+            let k = 0.96f32.powf(30.0 * step) * step / dt;
+            m = m.map(|c| c * k);
+            p = [0, 1, 2].map(|i| p[i] + m[i]);
+            left -= step;
+        }
+        let vel = m.map(|c| c / dt);
+        let speed = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2])
+            .sqrt()
+            .max(1e-3);
+        let axis = vel.map(|c| c / speed);
+        let len = (speed * (0.5 + 0.5 * bias(h(10), 0.5 - 0.705 / 2.0)) * curve(LENGTH, x))
+            .min(500.0)
+            * (age / 0.1).min(1.0);
+        let alpha = ((0.7 + 0.3 * h(11)) * curve(ALPHA, x)).clamp(0.0, 1.0);
+        let reference = curve(REF, x).clamp(0.0, 0.99);
+        let r = (20.0 + 15.0 * bias(h(12), 0.5 - 0.735 / 2.0)) * curve(RADIUS, x);
+        let k = h(13);
+        let c = [
+            [248.0f32, 227.0, 183.0],
+            [238.0, 222.0, 160.0],
+            [228.0, 212.0, 121.0],
+        ]
+        .map(|[lo, hi, fade]| lin(lo + (hi - lo) * k + (fade - lo - (hi - lo) * k) * x));
+        // The trail from `len` behind the particle, shifted forward 0.75 of its length.
+        let mid = 0.75 * len - 0.5 * len;
+        out.push(Sprite {
+            pos: [0, 1, 2].map(|i| p0[i] + p[i] + axis[i] * mid),
+            size: r,
+            colour: [
+                c[0] * 0.335 * 2.0 * alpha,
+                c[1] * 0.335 * 2.0 * alpha,
+                c[2] * 0.335 * 2.0 * alpha,
+                12.0 + 0.9 * alpha,
+            ],
+            axis: [axis[0], axis[1], axis[2], (0.5 * len).floor() + reference],
+        });
+    }
+}
+
 /// ratking_standard_bearer_explode_dust.vpcf (a child of the banner's explosion): 64 smoke
 /// puffs at once on a ring of radius 0.05 times control point 1's x (`size`) at random angles,
 /// 10..50 over control point 0, thrown out flat at 0.25..1.5 times `size`; living 1..3 s
@@ -728,7 +838,9 @@ fn nibble_glow(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
 /// alpha-blended rope strip along `axis.xyz` (rgb premultiplied): half length `axis.w`, half
 /// width `size`, 8 + 0.9 alpha a lit smoke puff facing the camera (rgb premultiplied, times
 /// the light there; faded by size on screen from axis.x to axis.y when axis.y is set, its
-/// texture at UV scale axis.w, 0 taken as 1), 9 the nibble icon facing the camera (rolled by `axis.x`, alpha from
+/// texture at UV scale axis.w, 0 taken as 1), 12 + 0.9 alpha a water streak along `axis.xyz`
+/// (rgb premultiplied, half length the whole part of `axis.w`, half width `size`, its alpha
+/// reference the fraction), 9 the nibble icon facing the camera (rolled by `axis.x`, alpha from
 /// `MARK_ICON`), 10 a dark disc facing the camera (glow_large_medium's alpha), 11 a glow facing
 /// the camera (glow04's alpha, alpha blended)), axis (xyz; w: a streak's half
 /// length, a mark's opacity).
@@ -1228,6 +1340,7 @@ impl System {
                         let size = self.point(doc, ch, 1, t).map_or(300.0, |c| c[0] as f32);
                         explode_dust(f(p0), size, age as f32, self.el as u32, out);
                         explode_beam(f(p0), age as f32, out);
+                        explode_streaks(f(p0), size, age as f32, self.el as u32, out);
                         continue;
                     }
                     let name = self.file.rsplit('/').next().unwrap_or("");

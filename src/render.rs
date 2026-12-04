@@ -2326,7 +2326,7 @@ struct SO {
     let e = normalize(g.eye.xyz - p);
     var w: vec3<f32>;
     var fade = 1.0;
-    if (c.a < 0.5 || (c.a > 3.5 && c.a < 4.5) || c.a > 7.95) {
+    if (c.a < 0.5 || (c.a > 3.5 && c.a < 4.5) || (c.a > 7.95 && c.a < 11.95)) {
         var r = cross(e, vec3<f32>(0.0, 0.0, 1.0));
         if (length(r) < 1e-4) { r = vec3<f32>(1.0, 0.0, 0.0); }
         r = normalize(r);
@@ -2344,7 +2344,9 @@ struct SO {
         // A rope strip along the axis, facing the camera around it, no end caps.
         var side = cross(axis.xyz, e);
         if (length(side) < 1e-4) { side = cross(axis.xyz, vec3<f32>(0.0, 0.0, 1.0)); }
-        w = p + axis.xyz * q.x * axis.w + normalize(side) * q.y * size;
+        // A water streak's alpha reference rides in axis.w's fraction.
+        let hl = select(axis.w, floor(axis.w), c.a > 11.95);
+        w = p + axis.xyz * q.x * hl + normalize(side) * q.y * size;
     } else if (c.a > 5.5) {
         // An upright rope strip facing the camera, no end caps, its colour faded as spritecard's
         // trail VS does (m_bEnableFadingAndClamping): by half-width over distance from the eye,
@@ -2398,6 +2400,36 @@ fn rope_lookup(x: f32, layers: f32) -> f32 {
 }
 
 @fragment fn fs_sprite(i: SO) -> @location(0) vec4<f32> {
+    if (i.c.a > 11.95) {
+        // A water streak (C_OP_RenderTrails), alpha blended premultiplied (alpha (a - 12) / 0.9,
+        // rgb premultiplied): pyroclastic's alpha times noise_voronoi_alpha's (UV scale 3 by
+        // 1.5), kept where above the alpha reference (fract(i.dark)) as its mean over the
+        // frames, by reference (rows 0, 0.1 .. 1) and by the distance in from the nearer edge
+        // (columns, eighths of the way to the middle).
+        // shortcut: the textures as that mean, so the shards' hard edges come out soft.
+        var t = array<f32, 88>(
+        0, 0.006, 0.067, 0.245, 0.461, 0.569, 0.551, 0.651,
+        0, 0.005, 0.062, 0.239, 0.46, 0.569, 0.551, 0.649,
+        0, 0.004, 0.053, 0.224, 0.452, 0.564, 0.55, 0.645,
+        0, 0.002, 0.041, 0.195, 0.427, 0.555, 0.545, 0.629,
+        0, 0.001, 0.028, 0.15, 0.368, 0.522, 0.514, 0.608,
+        0, 0, 0.016, 0.097, 0.27, 0.461, 0.395, 0.588,
+        0, 0, 0.005, 0.045, 0.175, 0.328, 0.258, 0.536,
+        0, 0, 0.001, 0.014, 0.08, 0.163, 0.103, 0.443,
+        0, 0, 0, 0.002, 0.018, 0.028, 0.016, 0.27,
+        0, 0, 0, 0, 0.004, 0.01, 0, 0.044,
+        0, 0, 0, 0, 0, 0, 0, 0);
+        let d = 1.0 - max(abs(i.q.x), abs(i.q.y));
+        let rf = clamp(fract(i.dark) * 10.0, 0.0, 9.999);
+        let dc = clamp(d * 8.0 - 0.5, 0.0, 6.999);
+        let r0 = i32(rf);
+        let c0 = i32(dc);
+        let fr = rf - f32(r0);
+        let fc = dc - f32(c0);
+        let k = mix(mix(t[r0 * 8 + c0], t[r0 * 8 + c0 + 1], fc),
+            mix(t[r0 * 8 + 8 + c0], t[r0 * 8 + 9 + c0], fc), fr);
+        return vec4<f32>(i.c.rgb * k, (i.c.a - 12.0) / 0.9 * k);
+    }
     if (i.c.a > 10.95) {
         // A glow: glow04's alpha by radius (its mean ring alpha, fitted within 0.034: 0.98 out
         // to 0.14 of the radius, down to 0 at 0.76), its rgb taken as 1, alpha blended.
