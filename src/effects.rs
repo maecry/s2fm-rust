@@ -142,6 +142,19 @@ pub fn spans(keys: &[(f64, bool)]) -> Vec<(f64, Option<f64>)> {
     out
 }
 
+/// A spot light as the deferred shader's barn light takes it: position and range (inches),
+/// colour (linear, falloff 1 / d^2 folded in at 1 inch), tan of the outer half angle,
+/// direction, and the inner cone as a fraction of the outer (tan theta / tan phi).
+#[derive(Clone, Copy, Debug)]
+pub struct Light {
+    pub pos: [f32; 3],
+    pub range: f32,
+    pub colour: [f32; 3],
+    pub tan_phi: f32,
+    pub dir: [f32; 3],
+    pub inner: f32,
+}
+
 /// One sprite: centre (inches), size (inches), colour (linear HDR, a = shape: 0 soft disc,
 /// 1 streak along `axis`, 2 ring on the ground, 3 dark ground mark, 4 glowing square card),
 /// axis (xyz; w: a streak's half length, a mark's opacity).
@@ -170,6 +183,42 @@ impl System {
     }
 
     /// The sprites this system shows at shot time `t`.
+    /// The lights this system casts at `t` (see `Light`): an aura's spot light
+    /// (ratking_standard_bearer_aura_light.vpcf, a child of the aura): C_OP_RenderStandardLight
+    /// spot, intensity 4, theta 10, phi 50 (half angles), colour [240 229 209], radius 300 times
+    /// the renderer's default m_flRadiusMultiplier 8, 200 inches over control point 0 pointing
+    /// down (orientation pitch 90), its alpha the collection age clamped to 1.
+    pub fn lights(&self, doc: &Doc, ch: &Channels, t: f64, out: &mut Vec<Light>) {
+        // shortcut: only the banner's aura light; exploded_aura and other heroes' auras carry
+        // their own light children, read them when a shot shows one.
+        if !self.file.ends_with("ratking_standard_bearer_aura.vpcf") {
+            return;
+        }
+        let keys = ch.switches(doc, self.el, "emitting");
+        for (start, stop) in spans(&keys) {
+            if t <= start || stop.is_some_and(|s| t > s) {
+                continue;
+            }
+            let Some(p0) = self.point(doc, ch, 0, t) else {
+                continue;
+            };
+            let alpha = (t - start).min(1.0) as f32;
+            // sRGB bytes to linear, times intensity, alpha and the old-style attenuation's
+            // quadratic 10000 (C_OP_RenderStandardLight, falloff linearity 0).
+            let colour = [240.0, 229.0, 209.0]
+                .map(|c: f32| crate::vmat::srgb_to_linear(c / 255.0) * 4.0 * alpha * 10000.0);
+            let (theta, phi) = (10f32.to_radians().tan(), 50f32.to_radians().tan());
+            out.push(Light {
+                pos: [p0[0] as f32, p0[1] as f32, p0[2] as f32 + 200.0],
+                range: 300.0 * 8.0,
+                colour,
+                tan_phi: phi,
+                dir: [0.0, 0.0, -1.0],
+                inner: theta / phi,
+            });
+        }
+    }
+
     pub fn sprites(&self, doc: &Doc, ch: &Channels, t: f64, out: &mut Vec<Sprite>) {
         let keys = ch.switches(doc, self.el, "emitting");
         let c = colour(&self.file);

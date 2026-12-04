@@ -1312,6 +1312,9 @@ struct G {
     curve0: vec4<f32>,
     curve1: vec4<f32>,
     lm: vec4<f32>,          // atlas uv of the lightmap cut's corner, 1 / its size (0: none)
+    // The effects' spot lights (effects::Light), three rows each: [pos, range], [colour,
+    // tan phi], [dir, inner]; unused ones black.
+    lights: array<vec4<f32>, 12>,
 };
 struct M {
     base: vec4<f32>, emissive: vec4<f32>, p: vec4<f32>, win: vec4<f32>, glow3: vec4<f32>,
@@ -1525,6 +1528,42 @@ const ENV_LAST_MIP: f32 = 6.0;
 // shortcut: the sun/bounce bands are left out; add them for a map whose light_environment has
 // skyambientbounce or a lit sun.
 fn ambient_sh() -> vec3<f32> { return g.sky.rgb / 3.0; }  // 3: SKY
+// The effects' spot lights as the deferred shader's barn-light loop lights a surface (no
+// shadows): inside the spot's frustum (near 1, far range), E = colour / max(d^2, 1) *
+// smoothstep(4 - 4 d / range) * smoothstep((1 - r) / (1 - inner)), r = tan(angle off the axis) /
+// tan phi, times the screen AO; diffuse E n.l albedo (1 - metal), specular E n.l F D Vis
+// (1 + 2 f0 rough^4 n.v), D and Vis without 1/pi as the shader has them.
+fn effect_lights(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, metal: f32,
+                 f0: vec3<f32>, rough: f32, ssao: f32) -> vec3<f32> {
+    var out = vec3<f32>(0.0);
+    for (var k = 0u; k < 4u; k++) {
+        let a = g.lights[k * 3u];
+        let b = g.lights[k * 3u + 1u];
+        let c = g.lights[k * 3u + 2u];
+        if (max(b.r, max(b.g, b.b)) <= 0.0) { continue; }
+        let dv = a.xyz - p;
+        let d = length(dv);
+        let l = dv / max(d, 1e-4);
+        let ca = dot(-l, c.xyz);
+        if (ca <= 0.0 || d * ca < 1.0 || d * ca > a.w) { continue; }
+        let r = sqrt(max(1.0 - ca * ca, 0.0)) / ca / b.w;
+        if (r >= 1.0) { continue; }
+        let cone = smoothstep(0.0, 1.0, (1.0 - r) / (1.0 - c.w));
+        let e = b.rgb * cone * smoothstep(0.0, 1.0, 4.0 - 4.0 * d / a.w) / max(d * d, 1.0) * ssao;
+        let nl = saturate(dot(n, l));
+        let nv = saturate(dot(n, v));
+        let h = normalize(l + v);
+        let rho = max(rough, 0.05);
+        let al = rho * rho;
+        let a2 = al * al;
+        let nh = saturate(dot(n, h));
+        let dd = a2 / max(1e-8, pow(nh * nh * (a2 - 1.0) + 1.0, 2.0));
+        let vis = 0.5 / max(1e-5, nl * (nv * (1.0 - al) + al) + nv * (nl * (1.0 - al) + al));
+        let f = f0 + (1.0 - f0) * pow(1.0 - saturate(dot(l, h)), 5.0);
+        out += e * nl * (albedo * (1.0 - metal) + f * dd * vis * (1.0 + f0 * 2.0 * rho * rho * rho * rho * nv));
+    }
+    return out;
+}
 struct EnvSpec { c: vec3<f32>, norm: f32, acc: f32 }
 // The deferred lighting shader's env map loop: front to back, each map taking smoothstep(its
 // edge fade) of what is left, sampled toward the reflection r box-projected (mixed back to r
@@ -2008,7 +2047,8 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         let km = mix(saturate((rough - 0.2) / 0.1), 0.0, metal);
         let sc = mix(ev.c + ambient_sh() * (1.0 - ev.acc), sl, km);
         let sn = mix(ev.norm + dot(ambient_sh(), lum) * (1.0 - ev.acc), dot(sl, lum), km);
-        col = env_light(dal, metal, f0, dot(n, v), rough, irr, sc, sn, ssao) * g.sun.w;
+        col = env_light(dal, metal, f0, dot(n, v), rough, irr, sc, sn, ssao) * g.sun.w
+            + effect_lights(i.w, n, v, dal, metal, f0, rough, ssao);
         // S2FM_DEBUG=irr: the lightmap irradiance on white.
         if (g.vig.w > 2.5 && g.vig.w < 3.5) { return vec4<f32>(irr * g.sun.w, 1.0); }
     } else if (i.probe.x >= 0.0) {
@@ -2023,7 +2063,8 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         let lum = vec3<f32>(0.2125, 0.7154, 0.0721);
         let sc = ev.c + ambient_sh() * (1.0 - ev.acc);
         let sn = ev.norm + dot(ambient_sh(), lum) * (1.0 - ev.acc);
-        col = env_light(dal, metal, f0, dot(n, v), rough, irr, sc, sn, ssao) * g.sun.w;
+        col = env_light(dal, metal, f0, dot(n, v), rough, irr, sc, sn, ssao) * g.sun.w
+            + effect_lights(i.w, n, v, dal, metal, f0, rough, ssao);
     } else {
         // Outside every probe volume: sky from above, a darker bounce from below. The map's
         // light_environment adds no live light (brightness 0), so there is no sun term.
@@ -4025,6 +4066,19 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 g.extend([look.vignette[3], 0.0, fwd[0] as f32, fwd[1] as f32]);
                 g.extend(look.curve);
                 g.extend(lm_uniform);
+                let mut lights = Vec::new();
+                for sys in &systems {
+                    sys.lights(doc, &ch, t, &mut lights);
+                }
+                g.resize(13 * 4, 0.0);
+                for k in 0..4 {
+                    g.extend(lights.get(k).map_or([0.0; 12], |l| {
+                        let [x, y, z] = l.pos;
+                        let [r, gg, b] = l.colour;
+                        let [dx, dy, dz] = l.dir;
+                        [x, y, z, l.range, r, gg, b, l.tan_phi, dx, dy, dz, l.inner]
+                    }));
+                }
                 gpu.queue.write_buffer(&gbuf, 0, bytes(&g));
                 if !actors.is_empty() {
                     let mut jm = Vec::with_capacity(joint_count * 16);
