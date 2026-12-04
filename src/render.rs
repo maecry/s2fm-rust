@@ -2305,6 +2305,7 @@ struct SO {
     @location(0) q: vec2<f32>,
     @location(1) c: vec4<f32>,
     @location(2) dark: f32,
+    @location(3) w: vec3<f32>,
 };
 @vertex fn vs_sprite(@builtin(vertex_index) vi: u32, @location(0) p: vec3<f32>,
                      @location(1) size: f32, @location(2) c: vec4<f32>,
@@ -2315,7 +2316,7 @@ struct SO {
     let e = normalize(g.eye.xyz - p);
     var w: vec3<f32>;
     var fade = 1.0;
-    if (c.a < 0.5 || (c.a > 3.5 && c.a < 4.5)) {
+    if (c.a < 0.5 || (c.a > 3.5 && c.a < 4.5) || c.a > 7.95) {
         var r = cross(e, vec3<f32>(0.0, 0.0, 1.0));
         if (length(r) < 1e-4) { r = vec3<f32>(1.0, 0.0, 0.0); }
         r = normalize(r);
@@ -2348,9 +2349,25 @@ struct SO {
     o.q = q;
     o.c = vec4<f32>(c.rgb * fade, c.a);
     o.dark = axis.w;
+    o.w = w;
     return o;
 }
 @fragment fn fs_sprite(i: SO) -> @location(0) vec4<f32> {
+    if (i.c.a > 7.95) {
+        // A lit smoke puff (spritecard: rgb * (light * diffuse 1), alpha blended,
+        // premultiplied; alpha (a - 8) / 0.9).
+        // Lit as its VS does, facing the camera: the light probes (the view's ambient SH where
+        // none cover) plus the effects' lights.
+        // shortcut: no env map or specular terms, the smoke texture a soft disc.
+        let r = length(i.q);
+        if (r > 1.0) { discard; }
+        let k = (i.c.a - 8.0) / 0.9 * pow(1.0 - r * r, 2.0);
+        let nv = normalize(g.eye.xyz - i.w);
+        let pr = probe_irr(i.w, nv);
+        let light = select(ambient_sh(), pr.rgb, pr.w >= 0.0)
+            + effect_light_sums(i.w, nv, nv, vec3<f32>(0.04), 1.0, 1.0, false).d;
+        return vec4<f32>(i.c.rgb * light * k, k);
+    }
     if (i.c.a > 6.5) {
         // The rat swarm ring's ropes, alpha blended (premultiplied; alpha (a - 7) / 0.9): across
         // them their gradient (black at 0.067, white over 0.349..0.651, black at 0.946) times

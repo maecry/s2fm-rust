@@ -410,12 +410,69 @@ fn swarm_ring(p0: [f32; 3], stacks: f32, age: f32, out: &mut Vec<Sprite>) {
     }
 }
 
+/// ratking_ratswarm_debuff_dust.vpcf: lit smoke (spritecard, alpha blended, diffuse 1 by
+/// default, overbright 2, gain 1 + add self 1.5), 30 a second, each living 0.75..1.7 s, born
+/// on a ring of radius 5 -> 10 by control point 3's x (the stacks) half an inch over control
+/// point 0 and thrown out at 20..(50 -> 150 by the stacks), rising under gravity 10; radius
+/// 20..25 times the renderer's 2 times a curve over its life (0.5 -> 1), alpha 0.75..0.85
+/// times one, colour random between [141 127 110] and [81 73 61] fading to [60 60 60].
+/// shortcut: thrown straight out, so the cloud spreads ~3x wider than the plates': its ring
+/// wave's yaw 90, C_OP_TwistAroundAxis (force -500 by a curve over age) and
+/// C_OP_AttractToControlPoint (no force amount in the vpcf; its class default not traced in
+/// particles.dll) are not drawn; smoke_soft as a soft disc; lit in render.rs.
+fn swarm_dust(p0: [f32; 3], stacks: f32, age: f32, seed: u32, out: &mut Vec<Sprite>) {
+    const ALPHA: &[Key] = &[
+        [0.0, 0.0, 0.0, 0.0],
+        [0.316324, 1.0, 0.089333, 0.089333],
+        [0.723582, 0.06464, -1.462682, -1.462682],
+        [1.0, 0.0, -0.233849, -0.233849],
+    ];
+    const GROW: &[Key] = &[
+        [0.0, 0.5, 1.760166, 1.760166],
+        [0.183074, 0.82224, 0.696584, 0.696584],
+        [0.717789, 1.0, 0.217596, 0.217596],
+        [1.0, 1.0, 0.0, 0.0],
+    ];
+    let s = (stacks / 5.0).clamp(0.0, 1.0);
+    let (r0, vmax) = (5.0 + 5.0 * s, 50.0 + 100.0 * s);
+    let first = ((age - 1.7) * 30.0).ceil().max(0.0) as u32;
+    let last = (age * 30.0).floor().max(0.0) as u32;
+    for n in first..=last {
+        let h = |k: u32| hash(seed ^ n.wrapping_mul(0x9e37_79b9) ^ k.wrapping_mul(0x85eb_ca6b));
+        let t = age - n as f32 / 30.0;
+        let life = 0.75 + 0.95 * h(1);
+        if !(0.0..life).contains(&t) {
+            continue;
+        }
+        let x = t / life;
+        let a = h(2) * std::f32::consts::TAU;
+        let d = r0 + (20.0 + (vmax - 20.0) * h(3)) * t;
+        let alpha = ((0.75 + 0.1 * h(5)) * curve(ALPHA, x)).clamp(0.0, 1.0);
+        let k = h(6);
+        let c = [[141.0f32, 81.0], [127.0, 73.0], [110.0, 61.0]].map(|[hi, lo]| {
+            let c = hi + (lo - hi) * k;
+            crate::vmat::srgb_to_linear((c + (60.0 - c) * x) / 255.0) * 2.0 * 2.5 * alpha
+        });
+        out.push(Sprite {
+            pos: [
+                p0[0] + d * a.cos(),
+                p0[1] + d * a.sin(),
+                p0[2] + 0.5 + 5.0 * t * t,
+            ],
+            size: (20.0 + 5.0 * h(4)) * 2.0 * curve(GROW, x),
+            colour: [c[0], c[1], c[2], 8.0 + 0.9 * alpha],
+            axis: [0.0; 4],
+        });
+    }
+}
+
 /// One sprite: centre (inches), size (inches), colour (linear HDR, a = shape: 0 soft disc,
 /// 1 streak along `axis`, 2 ring on the ground, 3 dark ground mark, 4 glowing square card,
 /// 6 an upright rope strip: half length `axis.w`, half width `size`, fading out as its
 /// width on screen goes from `axis.x` to `axis.y` of the screen's height), 7 + 0.9 alpha an
 /// alpha-blended rope strip along `axis.xyz` (rgb premultiplied): half length `axis.w`, half
-/// width `size`), axis (xyz; w: a streak's half
+/// width `size`, 8 + 0.9 alpha a lit smoke puff facing the camera (rgb premultiplied, times
+/// the light there)), axis (xyz; w: a streak's half
 /// length, a mark's opacity).
 #[derive(Clone, Copy, Debug)]
 pub struct Sprite {
@@ -630,6 +687,7 @@ impl System {
                     }
                     let stacks = self.point(doc, ch, 3, t).map_or(1.0, |c| c[0] as f32);
                     swarm_ring(f(p0), stacks, age as f32, out);
+                    swarm_dust(f(p0), stacks, age as f32, self.el as u32, out);
                 }
                 Kind::Projectile => {
                     if stop.is_some_and(|s| t > s) {
