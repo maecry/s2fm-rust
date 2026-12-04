@@ -161,6 +161,37 @@ impl Atlas {
             .unwrap_or_default()
     }
 
+    /// `vols` as the fragment shader samples them per pixel (render.rs `probe_irr`), in the same
+    /// order: per volume four vec4s (origin, cos -yaw; mins, sin -yaw; maxs, first texel as
+    /// bits; size), and their texels, face, z, y, x, each two u32 of packed f16 (r g, b 0).
+    pub fn gpu(&self, vols: &[&Volume]) -> (Vec<f32>, Vec<u32>) {
+        let (mut table, mut data) = (Vec::new(), Vec::new());
+        for v in vols {
+            let (s, c) = (-v.yaw).to_radians().sin_cos();
+            let f = |a: [f64; 3], w: f32| [a[0] as f32, a[1] as f32, a[2] as f32, w];
+            table.extend(f(v.origin, c as f32));
+            table.extend(f(v.mins, s as f32));
+            table.extend(f(v.maxs, f32::from_bits((data.len() / 2) as u32)));
+            table.extend(f(v.size.map(|x| x as f64), 0.0));
+            for face in 0..6 {
+                for z in 0..v.size[2] {
+                    for y in 0..v.size[1] {
+                        for x in 0..v.size[0] {
+                            let t = self.texel(
+                                face * self.depth + v.atlas[2] + z,
+                                v.atlas[0] + x,
+                                v.atlas[1] + y,
+                            );
+                            let h = |x: f32| half::f16::from_f32(x).to_bits() as u32;
+                            data.extend([h(t[0]) | h(t[1]) << 16, h(t[2])]);
+                        }
+                    }
+                }
+            }
+        }
+        (table, data)
+    }
+
     /// Irradiance at `p` (inches) for a surface facing `n` (unit): the six faces of the
     /// trilinearly blended probe, weighted by the squared normal. None outside every volume.
     pub fn sample(&self, vols: &[&Volume], p: [f64; 3], n: [f64; 3]) -> Option<[f32; 3]> {
@@ -254,5 +285,22 @@ classname                      \"light_omni2\"
             .sample(&vols, [1000.0, 0.0, 0.0], [0.0, 0.0, -1.0])
             .unwrap();
         assert_eq!((up[0], down[0]), (2.0, 5.0));
+    }
+
+    #[test]
+    fn gpu_layout_is_face_z_y_x() {
+        let vols = super::volumes(LUMP);
+        let vols: Vec<&super::Volume> = vols.iter().collect();
+        let mut slices = std::collections::HashMap::new();
+        for f in 0..6usize {
+            slices.insert(f * 10 + 7, (8, vec![[f as f32, 0.0, 0.0]; 8 * 10]));
+        }
+        let (table, data) = super::Atlas { depth: 10, slices }.gpu(&vols);
+        // One volume: four vec4s, its texels from 0; 2 x 4 x 1 probes, six faces.
+        assert_eq!((table.len(), table[11].to_bits(), table[12]), (16, 0, 2.0));
+        assert_eq!(data.len(), 2 * 2 * 4 * 6);
+        // Face 5's first probe: red 5.0 as f16 in the low half.
+        let red = data[2 * 2 * 4 * 5] & 0xffff;
+        assert_eq!(half::f16::from_bits(red as u16).to_f32(), 5.0);
     }
 }

@@ -135,7 +135,7 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
             let [mc, mb] = cb("g_vLayerMetalnessContrastBrightness1");
             [rc, rb, mc, mb]
         },
-        [0.5, 0.5, 0.5, 0.0],
+        [0.5, 0.5, 0.5, bloom_amount(&m["extras"]["vmat"], alpha)],
     ]);
     Material {
         name: m["name"].as_str().unwrap_or_default().to_string(),
@@ -695,6 +695,25 @@ fn load_file(
     Ok(mesh)
 }
 
+/// The bloom amount a material writes to the G-buffer (avg.w): pbr's PS, with
+/// F_OVERRIDE_BLOOM_AMOUNT, writes saturate(g_flOverrideBloomAmount1 * self-illum mask * 0.05)
+/// (the mask taken in the shader), which bloom_downsample reads; 0 without, -1 for blended
+/// materials, whose alpha stays their opacity.
+/// shortcut: pbr only; environment_parallax_layered (windows) and environment_blend write it
+/// too, through their glow and layer masks (decompiled beside the export), not drawn yet.
+fn bloom_amount(vmat: &Json, alpha: Alpha) -> f32 {
+    if alpha == Alpha::Blend {
+        return -1.0;
+    }
+    let on = vmat["IntParams"]["F_OVERRIDE_BLOOM_AMOUNT"].as_i64() == Some(1);
+    if vmat["ShaderName"].as_str() != Some("pbr.vfx") || !on {
+        return 0.0;
+    }
+    vmat["FloatParams"]["g_flOverrideBloomAmount1"]
+        .as_f64()
+        .unwrap_or(0.0) as f32
+}
+
 /// How a map material's vertex shader reads the vertex colour (COLOR_0, sRGB) and the draw's
 /// tint (the export's base colour factor, linear).
 #[derive(PartialEq, Clone, Copy)]
@@ -848,20 +867,28 @@ fn sky_mips(path: &Path) -> Result<Vec<(u32, u32, Vec<u16>)>, String> {
 /// probe volumes (`default_ents.vents` and `lightmaps/probes/`, exported by Source2Viewer),
 /// sampled once at load: map geometry does not move. Without those files nothing changes.
 /// Also returns the probe light at each of `points` as an ambient cube (+x, +y, +z, -x, -y,
-/// -z irradiance; -1 outside every volume).
+/// -z irradiance; -1 outside every volume), and the volumes and their probes as the fragment
+/// shader samples them per pixel (`Atlas::gpu`; one empty volume without probes).
 fn probe_light(
     meshes: &mut [Mesh],
     map_dir: &Path,
     points: &[[f64; 3]],
-) -> Result<Vec<[[f32; 4]; 6]>, String> {
+) -> Result<ProbeLight, String> {
     let none = vec![[[-1.0, 0.0, 0.0, 0.0]; 6]; points.len()];
+    // mins > maxs: holds nothing.
+    let empty = || {
+        let t = [
+            0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, -1.0, -1.0, -1.0, 0.0, 1.0, 1.0, 1.0,
+        ];
+        (t.into_iter().chain([0.0]).collect(), vec![0; 2])
+    };
     let Ok(text) = std::fs::read_to_string(map_dir.join("default_ents.vents")) else {
-        return Ok(none);
+        return Ok((none, empty()));
     };
     let dir = map_dir.join("lightmaps/probes");
     let slices = std::fs::read_dir(&dir).map_or(0, |d| d.count());
     if slices == 0 || !slices.is_multiple_of(6) {
-        return Ok(none);
+        return Ok((none, empty()));
     }
     let vols = crate::probes::volumes(&text);
     let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
@@ -894,7 +921,9 @@ fn probe_light(
         n[k % 3] = if k < 3 { 1.0 } else { -1.0 };
         n
     };
-    Ok(points
+    let gpu = atlas.gpu(&near);
+    let gpu = if gpu.0.is_empty() { empty() } else { gpu };
+    let cubes = points
         .iter()
         .zip(none)
         .map(|(&p, none)| {
@@ -904,8 +933,13 @@ fn probe_light(
                 std::array::from_fn(|k| [f[k][0], f[k][1], f[k][2], 0.0])
             })
         })
-        .collect())
+        .collect();
+    Ok((cubes, gpu))
 }
+
+/// `probe_light`'s result: the ambient cubes at the points, and the probe volume table and
+/// texels for the GPU.
+type ProbeLight = (Vec<[[f32; 4]; 6]>, (Vec<f32>, Vec<u32>));
 
 /// Gives the materials whose vmats were decompiled anywhere under the map folder `dir` what the
 /// glTF export leaves out: windows their layers, decals their glow; see vmat.rs.
@@ -1366,6 +1400,45 @@ fn sky_at(d: vec3<f32>, lod: f32) -> vec3<f32> {
     let uv = vec2<f32>(-atan2(n.y, n.x) / 6.2831853, acos(clamp(n.z, -1.0, 1.0)) / 3.1415927);
     return textureSampleLevel(sky_t, sky_s, uv, lod).rgb;
 }
+// The light probe volumes near the shot (probes.rs Atlas::gpu): four vec4s per volume (origin,
+// cos -yaw; mins, sin -yaw; maxs, first texel; size), smallest first, and their probes (face,
+// z, y, x; rgb as f16).
+@group(0) @binding(20) var<storage, read> pvols: array<vec4<f32>>;
+@group(0) @binding(21) var<storage, read> ptexels: array<vec2<u32>>;
+// Irradiance at p for a surface facing n, as probes.rs Atlas::sample: the first volume holding
+// p, its probes blended trilinearly, the faces weighted by the squared normal; w -1 outside.
+fn probe_irr(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
+    for (var k = 0u; k < arrayLength(&pvols) / 4u; k++) {
+        let o = pvols[k * 4u];
+        let lo = pvols[k * 4u + 1u];
+        let hi = pvols[k * 4u + 2u];
+        let size = pvols[k * 4u + 3u].xyz;
+        let d = p - o.xyz;
+        let l = vec3<f32>(d.x * o.w - d.y * lo.w, d.x * lo.w + d.y * o.w, d.z);
+        if (any(l < lo.xyz) || any(l > hi.xyz)) { continue; }
+        let gp = clamp((l - lo.xyz) / (hi.xyz - lo.xyz) * size - 0.5, vec3<f32>(0.0), size - 1.0);
+        let i0 = vec3<u32>(floor(gp));
+        let f = gp - floor(gp);
+        let sz = vec3<u32>(size);
+        let base = bitcast<u32>(hi.w);
+        var out = vec3<f32>(0.0);
+        for (var a = 0u; a < 3u; a++) {
+            let w = n[a] * n[a];
+            if (w == 0.0) { continue; }
+            let face = select(a + 3u, a, n[a] >= 0.0);
+            for (var c = 0u; c < 8u; c++) {
+                let co = vec3<u32>(c & 1u, (c >> 1u) & 1u, (c >> 2u) & 1u);
+                let q = min(i0 + co, sz - 1u);
+                let cw = select(1.0 - f, f, co == vec3<u32>(1u));
+                let t = ptexels[base + ((face * sz.z + q.z) * sz.y + q.y) * sz.x + q.x];
+                let rgb = vec3<f32>(unpack2x16float(t.x), unpack2x16float(t.y).x);
+                out += rgb * cw.x * cw.y * cw.z * w;
+            }
+        }
+        return vec4<f32>(out, 1.0);
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, -1.0);
+}
 fn vertex(p: vec3<f32>, n: vec3<f32>, t: vec4<f32>, uv: vec2<f32>, c: vec4<f32>, lm: vec2<f32>,
           probe: vec3<f32>, uv1: vec2<f32>) -> VO {
     var o: VO;
@@ -1769,8 +1842,10 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         // S2FM_DEBUG=irr: the lightmap irradiance on white.
         if (g.vig.w > 2.5 && g.vig.w < 3.5) { return vec4<f32>(irr * g.sun.w, 1.0); }
     } else if (i.probe.x >= 0.0) {
-        // Baked probe irradiance (per vertex, from the map's light probe volumes).
-        let irr = i.probe * ao;
+        // Baked probe irradiance from the map's light probe volumes, per pixel as the game
+        // samples them; the vertex's (sampled at load) where no volume holds the pixel.
+        let pp = probe_irr(i.w, n);
+        let irr = select(i.probe, pp.rgb, pp.w >= 0.0) * ao;
         col = env_light(select(base.rgb, wa, win), metal, f0, dot(n, v), rough, irr, irr, ssao) * g.sun.w;
     } else {
         // Outside every probe volume: sky from above, a darker bounce from below. The map's
@@ -1795,7 +1870,11 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         if (i.lm.x >= 0.0) { tint = vec3<f32>(0.0, 1.0, 0.0); } else if (i.probe.x >= 0.0) { tint = vec3<f32>(0.0, 0.3, 1.0); }
         return vec4<f32>(base.rgb * tint, base.a);
     }
-    return vec4<f32>(col, base.a);
+    // Opaque surfaces put their bloom amount in the alpha (the G-buffer's target 2 y): pbr's
+    // saturate(amount * self-illum mask * 0.05), the mask 1 without self-illum.
+    if (m.avg.w < 0.0) { return vec4<f32>(col, base.a); }
+    let bmask = select(1.0, es.r, m.emissive.w >= 0.0);
+    return vec4<f32>(col, saturate(m.avg.w * bmask * 0.05));
 }
 
 // Volumetric fog (fog.rs; cs_volumetric_fog.vfx and deferred_fogging.vfx's D_VOLUMETRIC_FOG,
@@ -1885,12 +1964,12 @@ fn hable(x: vec3<f32>) -> vec3<f32> {
 }
 // The background: the sky panorama along each pixel's view ray (the flat sky colour without it).
 @fragment fn fs_sky(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    if (g.sky.w <= 0.0) { return vec4<f32>(g.sky.rgb, 1.0); }
+    if (g.sky.w <= 0.0) { return vec4<f32>(g.sky.rgb, 0.0); }
     let ndc = p.xy / vec2<f32>(textureDimensions(scene_depth)) * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
     let r0 = g.clip[0].xyz;
     let r1 = g.clip[1].xyz;
     let ray = g.clip[3].xyz + ndc.x * r0 / dot(r0, r0) + ndc.y * r1 / dot(r1, r1);
-    return vec4<f32>(sky_at(ray, 0.0), 1.0);
+    return vec4<f32>(sky_at(ray, 0.0), 0.0);
 }
 @group(0) @binding(5) var bloom: texture_2d<f32>;
 @group(0) @binding(6) var bloom_s: sampler;
@@ -1985,7 +2064,8 @@ struct SO {
 "#;
 
 // citadel bloom_downsample.vfx (D_DOWNSAMPLE_MODE): four taps, 4x down, each kept by how far its
-// luminance is over the threshold; then a pyramid of 2x box downsamples summed back up with the
+// luminance is over the threshold, a surface's bloom amount b (the alpha) standing in for it as
+// 20b, its colour scaled by 20b; then a pyramid of 2x box downsamples summed back up with the
 // vpost's blur weights (m_flBlurWeight, one per level).
 // shortcut: Valve blurs each level with gaussian_bloom_blur.vfx; tent upsampling stands in for it.
 const BLOOM: &str = r#"
@@ -2003,8 +2083,10 @@ const BLOOM: &str = r#"
     var c = vec3<f32>(0.0);
     for (var i = 0; i < 4; i++) {
         let o = vec2<f32>(select(-1.0, 1.0, i >= 2), select(-1.0, 1.0, i == 1 || i == 2));
-        let x = max(textureSampleLevel(a, s, uv + o / d, 0.0).rgb, vec3<f32>(0.0));
-        let l = dot(x, vec3<f32>(0.3, 0.59, 0.11));
+        let t = textureLoad(a, vec2<i32>(clamp(uv * d + o, vec2<f32>(0.0), d - 1.0)), 0);
+        let lin = max(textureSampleLevel(a, s, uv + o / d, 0.0).rgb, vec3<f32>(0.0));
+        let x = lin * select(1.0, t.a * 20.0, t.a > 0.0);
+        let l = select(dot(x, vec3<f32>(0.3, 0.59, 0.11)), t.a * 20.0, t.a > 0.0);
         c += x * clamp((l - BLOOM_THRESHOLD) / BLOOM_WIDTH, 0.0, 1.0);
     }
     return vec4<f32>(c * 0.25, 1.0);
@@ -2328,7 +2410,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             })
         })
         .collect();
-    let cubes = probe_light(
+    let (cubes, (probe_table, probe_data)) = probe_light(
         &mut meshes[..map_meshes],
         &assets.join("deadlock/maps").join(name),
         &points,
@@ -2400,6 +2482,8 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             },
             storage(7, wgpu::ShaderStages::VERTEX),
             storage(8, vf),
+            storage(20, wgpu::ShaderStages::FRAGMENT),
+            storage(21, wgpu::ShaderStages::FRAGMENT),
             wgpu::BindGroupLayoutEntry {
                 binding: 9,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -2604,6 +2688,15 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    let storage_init = |data: &[u8]| {
+        d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: data,
+            usage: wgpu::BufferUsages::STORAGE,
+        })
+    };
+    let probe_vols = storage_init(bytes(&probe_table));
+    let probe_texels = storage_init(bytes(&probe_data));
     let cubes_buf = d.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: 96 * actors.len().max(1) as u64,
@@ -2708,6 +2801,14 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 binding: 12,
                 resource: wgpu::BindingResource::TextureView(&ao_final),
             },
+            wgpu::BindGroupEntry {
+                binding: 20,
+                resource: probe_vols.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 21,
+                resource: probe_texels.as_entire_binding(),
+            },
         ],
     });
     let sampler = d.create_sampler(&wgpu::SamplerDescriptor {
@@ -2755,7 +2856,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             .and_then(Option::as_ref)
         {
             let [r, g, b] = average(mips);
-            params[11] = [r, g, b, 0.0];
+            params[11] = [r, g, b, params[11][3]];
         }
         for (img, row) in [(5, 14 + 3), (7, 14 + UPPER + 3)] {
             if let Some(mips) = m.images[img]
@@ -2909,7 +3010,10 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: HDR,
-                    blend: (alpha == Alpha::Blend).then_some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend: (alpha == Alpha::Blend).then_some(wgpu::BlendState {
+                        alpha: KEEP_ALPHA,
+                        ..wgpu::BlendState::ALPHA_BLENDING
+                    }),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -3035,7 +3139,8 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                         dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
                         operation: wgpu::BlendOperation::Add,
                     },
-                    alpha: wgpu::BlendComponent::OVER,
+                    // The alpha holds the bloom amount of the surface under the sprite.
+                    alpha: KEEP_ALPHA,
                 }),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
@@ -3674,7 +3779,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                                     r: look.sky[0] as f64,
                                     g: look.sky[1] as f64,
                                     b: look.sky[2] as f64,
-                                    a: 1.0,
+                                    a: 0.0,
                                 }),
                                 store: wgpu::StoreOp::Discard,
                             },
@@ -3856,6 +3961,14 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
 
 /// Light scale: lights.json colours are 0..1; these bring them to the tone curve's range.
 /// shortcut: hand-tuned against SFM plates; step 4 replaces them with the baked lightmap.
+/// Blending that leaves the target's alpha, the opaque surface's bloom amount, as it was:
+/// translucent passes do not write the G-buffer.
+const KEEP_ALPHA: wgpu::BlendComponent = wgpu::BlendComponent {
+    src_factor: wgpu::BlendFactor::Zero,
+    dst_factor: wgpu::BlendFactor::One,
+    operation: wgpu::BlendOperation::Add,
+};
+
 /// basepostprocess_deadlock.vpost m_flBlurWeight: bloom pyramid levels, 1/4 size down.
 const BLOOM_WEIGHTS: [f32; 5] = [0.0, 0.070259, 0.181076, 0.300013, 0.448652];
 const SUN: f32 = 3.0;
@@ -3930,7 +4043,10 @@ mod tests {
     fn the_shader_validates() {
         let m = wgpu::naga::front::wgsl::parse_str(&super::SHADER.replace("BLOOM_STRENGTH", "0.5"))
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(super::SHADER)));
-        wgpu::naga::valid::Validator::new(Default::default(), Default::default())
+        // unpack2x16float (the probe texels) needs FLOAT16_IN_FLOAT32: every backend but old GL.
+        let caps = wgpu::naga::valid::Capabilities::default()
+            | wgpu::naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+        wgpu::naga::valid::Validator::new(Default::default(), caps)
             .validate(&m)
             .unwrap();
     }
