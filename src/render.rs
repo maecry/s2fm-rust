@@ -2689,7 +2689,8 @@ fn rope_lookup(x: f32, layers: f32) -> f32 {
     } else if (i.c.a > 0.5) {
         k = smoothstep(1.0, 0.0, abs(i.q.y)) * smoothstep(1.0, 0.6, abs(i.q.x));
     } else {
-        k = pow(1.0 - r, 2.0);
+        // A flare (effects::grenade_burst) when i.dark (axis.w) is its gaussian's sigma.
+        k = select(pow(1.0 - r, 2.0), exp(-r * r / (2.0 * i.dark * i.dark)), i.dark > 0.0);
     }
     return vec4<f32>(i.c.rgb * k, 0.0);
 }
