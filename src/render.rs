@@ -508,6 +508,8 @@ struct Look {
     fog_range: [f32; 2],
     /// Hable: shoulder, linear strength, linear angle, toe strength, toe num, toe denom, white, exposure.
     curve: [f32; 8],
+    /// The vpost's bloom: strength, threshold.
+    bloom: [f32; 2],
 }
 
 fn look(path: &Path) -> Look {
@@ -539,6 +541,10 @@ fn look(path: &Path) -> Look {
             n(&t["ToeDenom"], 0.3),
             n(&t["WhitePoint"], 11.2),
             n(&t["ExposureBias"], 0.0),
+        ],
+        bloom: [
+            n(&j["bloom"]["strength"], 0.0),
+            n(&j["bloom"]["threshold"], 1.0),
         ],
     }
 }
@@ -698,6 +704,8 @@ fn ggx(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32, f0: vec3<f32>) -> v
         let band = vec3<f32>(-u.z, -u.x, u.y) * sqrt(3.0);
         let irr = max(dc * (0.886227 + 1.023328 * dot(band, n)) / PI, vec3<f32>(0.0));
         col = (diffuse + f0 * (1.0 - rough) * 0.5) * irr * g.sun.w;
+        // S2FM_DEBUG=irr: the lightmap irradiance on white.
+        if (g.fog.w > 2.5) { return vec4<f32>(irr * g.sun.w, 1.0); }
     } else if (i.probe.x >= 0.0) {
         // Baked probe irradiance (per vertex, from the map's light probe volumes).
         col = (diffuse + f0 * (1.0 - rough) * 0.5) * i.probe * ao * g.sun.w;
@@ -716,7 +724,7 @@ fn ggx(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32, f0: vec3<f32>) -> v
     } else {
         col += emit;
     }
-    if (g.fog.w > 1.5) {
+    if (g.fog.w > 1.5 && g.fog.w < 2.5) {
         // S2FM_DEBUG=light: emitted light only, windows red, other emissives green.
         if (win) { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }
         return vec4<f32>(0.0, min(max(emit.r, max(emit.g, emit.b)), 1.0), 0.0, 1.0);
@@ -744,10 +752,58 @@ fn hable(x: vec3<f32>) -> vec3<f32> {
     let p = vec2<f32>(f32((k << 1u) & 2u), f32(k & 2u));
     return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
 }
+@group(0) @binding(5) var bloom: texture_2d<f32>;
+@group(0) @binding(6) var bloom_s: sampler;
 @fragment fn fs_tone(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    let x = textureLoad(hdr, vec2<i32>(p.xy), 0).rgb * exp2(g.curve1.w);
+    // citadel post_process.vfx: (x * ExposureBias (a plain scale, not stops) + bloom * strength)
+    // * 2.8, clamped at the white point, then Hable.
     let w = vec3<f32>(g.curve1.z);
+    let b = textureSampleLevel(bloom, bloom_s, p.xy / vec2<f32>(textureDimensions(hdr)), 0.0).rgb;
+    let e = max(textureLoad(hdr, vec2<i32>(p.xy), 0).rgb, vec3<f32>(0.0)) * g.curve1.w;
+    let x = min((e + b * BLOOM_STRENGTH) * 2.8, w);
     return vec4<f32>(clamp(hable(x) / hable(w), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+"#;
+
+// citadel bloom_downsample.vfx (D_DOWNSAMPLE_MODE): four taps, 4x down, each kept by how far its
+// luminance is over the threshold; then a pyramid of 2x box downsamples summed back up with the
+// vpost's blur weights (m_flBlurWeight, one per level).
+// shortcut: Valve blurs each level with gaussian_bloom_blur.vfx; tent upsampling stands in for it.
+const BLOOM: &str = r#"
+@group(0) @binding(0) var a: texture_2d<f32>;
+@group(0) @binding(1) var b: texture_2d<f32>;
+@group(0) @binding(2) var s: sampler;
+@group(0) @binding(3) var<uniform> k: vec4<f32>;  // x: this level's weight
+@vertex fn vs_full(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn bright(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let d = vec2<f32>(textureDimensions(a));
+    let uv = p.xy * 4.0 / d;
+    var c = vec3<f32>(0.0);
+    for (var i = 0; i < 4; i++) {
+        let o = vec2<f32>(select(-1.0, 1.0, i >= 2), select(-1.0, 1.0, i == 1 || i == 2));
+        let x = max(textureSampleLevel(a, s, uv + o / d, 0.0).rgb, vec3<f32>(0.0));
+        let l = dot(x, vec3<f32>(0.3, 0.59, 0.11));
+        c += x * clamp((l - BLOOM_THRESHOLD) / BLOOM_WIDTH, 0.0, 1.0);
+    }
+    return vec4<f32>(c * 0.25, 1.0);
+}
+@fragment fn down(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureSampleLevel(a, s, p.xy * 2.0 / vec2<f32>(textureDimensions(a)), 0.0);
+}
+@fragment fn up(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let uv = p.xy / vec2<f32>(textureDimensions(a));
+    let t = 0.5 / vec2<f32>(textureDimensions(b));
+    let coarse = textureSampleLevel(b, s, uv + vec2<f32>(-t.x, -t.y), 0.0)
+        + textureSampleLevel(b, s, uv + vec2<f32>(t.x, -t.y), 0.0)
+        + textureSampleLevel(b, s, uv + vec2<f32>(-t.x, t.y), 0.0)
+        + textureSampleLevel(b, s, uv + vec2<f32>(t.x, t.y), 0.0);
+    return textureLoad(a, vec2<i32>(p.xy), 0) * k.x + coarse * 0.25;
+}
+@fragment fn top(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(a, vec2<i32>(p.xy), 0) * k.x;
 }
 "#;
 
@@ -863,6 +919,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
     let debug = match std::env::var("S2FM_DEBUG").as_deref() {
         Ok("paths") => 1.0f32,
         Ok("light") => 2.0,
+        Ok("irr") => 3.0,
         _ => 0.0,
     };
     let (w, h) = (tm.width.max(16), tm.height.max(16));
@@ -970,7 +1027,21 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
     let d = &gpu.device;
     let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("s2fm"),
-        source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        source: wgpu::ShaderSource::Wgsl(
+            SHADER
+                .replace("BLOOM_STRENGTH", &format!("{:?}", look.bloom[0]))
+                .into(),
+        ),
+    });
+    let bloom_module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("bloom"),
+        source: wgpu::ShaderSource::Wgsl(
+            BLOOM
+                .replace("BLOOM_THRESHOLD", &format!("{:?}", look.bloom[1]))
+                // m_flBloomThresholdWidth, not in lights.json
+                .replace("BLOOM_WIDTH", "0.999")
+                .into(),
+        ),
     });
     let uniform = |binding, vis| wgpu::BindGroupLayoutEntry {
         binding,
@@ -1009,7 +1080,31 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
     });
     let tone_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
-        entries: &[uniform(0, vf), tex_entry(1, false)],
+        entries: &[
+            uniform(0, vf),
+            tex_entry(1, false),
+            tex_entry(5, true),
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let bloom_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            tex_entry(0, true),
+            tex_entry(1, true),
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            uniform(3, wgpu::ShaderStages::FRAGMENT),
+        ],
     });
     let mlayout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
@@ -1272,6 +1367,40 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         cache: None,
     });
 
+    let bloom_pipe = |entry: &str| {
+        d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(&d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&bloom_layout)],
+                immediate_size: 0,
+            })),
+            vertex: wgpu::VertexState {
+                module: &bloom_module,
+                entry_point: Some("vs_full"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &bloom_module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                targets: &[Some(HDR.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let bloom_pipes = [
+        bloom_pipe("bright"),
+        bloom_pipe("down"),
+        bloom_pipe("up"),
+        bloom_pipe("top"),
+    ];
+
     let gpu_meshes: Vec<(wgpu::Buffer, wgpu::Buffer)> = meshes
         .iter()
         .map(|m| {
@@ -1304,6 +1433,69 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
     .create_view(&Default::default());
     let ldr = target(&gpu, w, h, 1, LDR, rt | wgpu::TextureUsages::COPY_SRC);
     let ldr_view = ldr.create_view(&Default::default());
+    // Bloom levels at 1/4 .. 1/64 size: `down` (thresholded, then box filtered) and `up` (summed).
+    let tb = rt | wgpu::TextureUsages::TEXTURE_BINDING;
+    let n = BLOOM_WEIGHTS.len();
+    let level = |k: usize| {
+        target(
+            &gpu,
+            (w >> (2 + k)).max(1),
+            (h >> (2 + k)).max(1),
+            1,
+            HDR,
+            tb,
+        )
+        .create_view(&Default::default())
+    };
+    let down: Vec<wgpu::TextureView> = (0..n).map(level).collect();
+    let up: Vec<wgpu::TextureView> = (0..n).map(level).collect();
+    let bloom_bind = |a: &wgpu::TextureView, b: &wgpu::TextureView, weight: f32| {
+        let k = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytes(&[weight, 0.0, 0.0, 0.0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &bloom_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(a),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(b),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&lm_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: k.as_entire_binding(),
+                },
+            ],
+        })
+    };
+    // (pipeline, bind group, target), in order: bright, downs, then ups from the coarsest.
+    let mut bloom_passes = vec![(0, bloom_bind(&resolved, &resolved, 0.0), &down[0])];
+    for k in 1..n {
+        bloom_passes.push((1, bloom_bind(&down[k - 1], &down[k - 1], 0.0), &down[k]));
+    }
+    // The coarsest level has no coarser one under it.
+    bloom_passes.push((
+        3,
+        bloom_bind(&down[n - 1], &down[n - 1], BLOOM_WEIGHTS[n - 1]),
+        &up[n - 1],
+    ));
+    for k in (0..n - 1).rev() {
+        bloom_passes.push((
+            2,
+            bloom_bind(&down[k], &up[k + 1], BLOOM_WEIGHTS[k]),
+            &up[k],
+        ));
+    }
     let tone_bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &tone_layout,
@@ -1315,6 +1507,14 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: wgpu::BindingResource::TextureView(&resolved),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&up[0]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::Sampler(&lm_sampler),
             },
         ],
     });
@@ -1432,6 +1632,24 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                         pass.draw_indexed(first..first + count, 0, 0..1);
                     }
                 }
+                for (pipe, bind, view) in &bloom_passes {
+                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: None,
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(&bloom_pipes[*pipe]);
+                    pass.set_bind_group(0, bind, &[]);
+                    pass.draw(0..3, 0..1);
+                }
                 {
                     let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: None,
@@ -1507,6 +1725,8 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
 
 /// Light scale: lights.json colours are 0..1; these bring them to the tone curve's range.
 /// shortcut: hand-tuned against SFM plates; step 4 replaces them with the baked lightmap.
+/// basepostprocess_deadlock.vpost m_flBlurWeight: bloom pyramid levels, 1/4 size down.
+const BLOOM_WEIGHTS: [f32; 5] = [0.0, 0.070259, 0.181076, 0.300013, 0.448652];
 const SUN: f32 = 3.0;
 const SKY: f32 = 3.0;
 /// Lightmap irradiance scale (1 = as baked).
