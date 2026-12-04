@@ -66,7 +66,7 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
     let emissive = g.image(file, &m["emissiveTexture"]);
     // Some map overlays export an all-zero tint where the object had none: draw them untinted.
     let mut base: [f32; 4] = std::array::from_fn(|i| f(&pbr["baseColorFactor"], i, 1.0));
-    if base[..3] == [0.0; 3] {
+    if base[..3] == [0.0; 3] || Paint::of(&m["extras"]["vmat"]) == Paint::Simple {
         base[..3].copy_from_slice(&[1.0; 3]);
     }
     // For world geometry the export's factor is the aggregate draw's tint (m_vTintColor; one
@@ -122,7 +122,16 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
             tint,
             ov,
             npr(&m["extras"]["vmat"]),
-            [rim_mask(&m["extras"]["vmat"]), 0.0, 0.0, 0.0],
+            [
+                rim_mask(&m["extras"]["vmat"]),
+                0.0,
+                if Paint::of(&m["extras"]["vmat"]) == Paint::Simple {
+                    1.0
+                } else {
+                    0.0
+                },
+                0.0,
+            ],
             {
                 let v = &m["extras"]["vmat"]["VectorParams"];
                 let cb = |k: &str| [f(&v[k], 0, 1.0), f(&v[k], 1, 0.0)];
@@ -358,6 +367,16 @@ fn load_file(
                 attr("TEXCOORD_0"),
                 attr("COLOR_0"),
             );
+            let vmat = &j["materials"][p["material"].as_u64().unwrap_or(u64::MAX) as usize]["extras"]
+                ["vmat"];
+            let paint = Paint::of(vmat);
+            let blend_params = attr("_TEXCOORD_4");
+            let instance = {
+                let f = &j["materials"][p["material"].as_u64().unwrap_or(u64::MAX) as usize]["pbrMetallicRoughness"]
+                    ["baseColorFactor"];
+                let c: [f64; 3] = std::array::from_fn(|i| f[i].as_f64().unwrap_or(1.0));
+                if c == [0.0; 3] { [1.0; 3] } else { c }
+            };
             let joints = attr("JOINTS_0").zip(attr("WEIGHTS_0"));
             // Source2Viewer names the lightmap UV like any other 2D TEXCOORD_n (n >= 1, draw-call
             // order). shortcut: guessed as the last of TEXCOORD_1/2 that stays inside the atlas;
@@ -427,6 +446,12 @@ fn load_file(
                     };
                     // Merged map meshes give all-zero colour to parts that had no vertex paint.
                     let c = if c == [0.0; 4] { [1.0; 4] } else { c };
+                    // vColorBlendValues: roughness, metalness, self-illum (x10), tint weight.
+                    let b = match blend_params.as_deref() {
+                        Some((b, 4)) => [b[v * 4], b[v * 4 + 1], b[v * 4 + 2], b[v * 4 + 3]],
+                        _ => [1.0, 0.0, 0.0, 1.0],
+                    };
+                    let c = paint.tint(c, b, instance);
                     mesh.verts.extend(p);
                     mesh.verts
                         .extend([n[2], n[0], n[1], t[2], t[0], t[1], tw].map(|x| x as f32));
@@ -438,6 +463,7 @@ fn load_file(
                     });
                     mesh.verts.extend([-1.0, 0.0, 0.0]);
                     mesh.verts.extend(match uv1.as_deref() {
+                        _ if paint == Paint::Simple => [b[0] as f32, b[1] as f32],
                         Some((u, 2)) => [u[v * 2] as f32, u[v * 2 + 1] as f32],
                         _ => [0.0, 0.0],
                     });
@@ -457,6 +483,57 @@ fn load_file(
         }
     }
     Ok(mesh)
+}
+
+/// How a map material's vertex shader reads the vertex colour (COLOR_0, sRGB) and the draw's
+/// tint (the export's base colour factor, linear).
+#[derive(PartialEq, Clone, Copy)]
+enum Paint {
+    /// As given (windows, unknown shaders).
+    Raw,
+    /// environment_blend/layer: vBlendColorTint, its alpha the weight.
+    Blend,
+    /// environment_simple: also the draw's tint, weighted by vColorBlendValues.w (_TEXCOORD_4);
+    /// the tint moves from the material factor into the vertex colour, its alpha carries
+    /// vColorBlendValues.z (self-illum) and uv1 its xy (roughness, metalness).
+    Simple,
+    /// pbr with S_PAINT_VERTEX_COLORS / S_VERTEX_COLOR: vVertexColor, alpha kept (opacity).
+    Pbr,
+    /// pbr without: no vertex colour.
+    None,
+}
+
+impl Paint {
+    fn of(vmat: &Json) -> Paint {
+        let int = |k: &str| vmat["IntParams"][k].as_i64().unwrap_or(0) != 0;
+        match vmat["ShaderName"].as_str().unwrap_or("") {
+            "environment_blend.vfx" | "environment_layer.vfx" => Paint::Blend,
+            "environment_simple.vfx" => Paint::Simple,
+            "pbr.vfx" if int("F_PAINT_VERTEX_COLORS") || int("F_VERTEX_COLOR") => Paint::Pbr,
+            "pbr.vfx" => Paint::None,
+            _ => Paint::Raw,
+        }
+    }
+
+    /// The colour the shader multiplies the albedo by, from vertex colour `c`, blend values `b`
+    /// (_TEXCOORD_4) and the draw's tint.
+    fn tint(self, c: [f64; 4], b: [f64; 4], draw: [f64; 3]) -> [f64; 4] {
+        let lin = |x: f64| crate::vmat::srgb_to_linear(x as f32) as f64;
+        let paint = |i: usize| 1.0 + (lin(c[i]) - 1.0) * c[3];
+        match self {
+            Paint::Raw => c,
+            Paint::Blend => [paint(0), paint(1), paint(2), 1.0],
+            Paint::Simple => std::array::from_fn(|i| {
+                if i < 3 {
+                    paint(i) * (1.0 + (draw[i] - 1.0) * b[3])
+                } else {
+                    b[2]
+                }
+            }),
+            Paint::Pbr => [lin(c[0]), lin(c[1]), lin(c[2]), c[3]],
+            Paint::None => [1.0; 4],
+        }
+    }
 }
 
 /// The lightmap atlas side, in texels (directional_irradiance_sh2_*.vtex_c).
@@ -1276,6 +1353,12 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     var base = vec4<f32>(layer_albedo(tb.rgb, i.w, i.n), tb.a) * m.base * i.c;
     // The outline's albedo: npr_dummy.vmat's outline colour (dark and bright alike) over it.
     if (i.hull > 0.5) { base = vec4<f32>(mix(base.rgb, vec3<f32>(0.039, 0.0039, 0.0039), 0.749), base.a); }
+    // environment_simple (m.rim.z): opaque; the vertex alpha is its self-illum, uv1 its
+    // roughness and metalness (vColorBlendValues).
+    // shortcut: the tint goes through g_tColor's alpha (TextureTintMask), which the export drops;
+    // taken as 1 (hotspot_generic_simple_01's is), export it if a prop tints where it should not.
+    let simple = m.rim.z > 0.5;
+    if (simple) { base.a = 1.0; }
     if (m.p.z >= 0.0 && base.a < m.p.z) { discard; }
     let es = textureSample(t_emit, s, select(i.uv, i.uv1, m.win.y > 0.5));
     // emissive.w >= 0: the emissive image is a self-illum mask, its tint taken toward the albedo
@@ -1287,8 +1370,8 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     let orm = select(os, vec4<f32>(1.0, 1.0, 0.0, 1.0), win);
     let ao = orm.r;
     // environment_blend's layer contrast/brightness: saturate((x - 0.5 + b) * c + 0.5).
-    let rough = clamp((orm.g * m.p.y - 0.5 + m.layer.y) * m.layer.x + 0.5, 0.04, 1.0);
-    let metal = saturate((orm.b * m.p.x - 0.5 + m.layer.w) * m.layer.z + 0.5);
+    let rough = clamp(select((orm.g * m.p.y - 0.5 + m.layer.y) * m.layer.x + 0.5, i.uv1.x, simple), 0.04, 1.0);
+    let metal = saturate(select((orm.b * m.p.x - 0.5 + m.layer.w) * m.layer.z + 0.5, i.uv1.y, simple));
     var nn = normalize(i.n);
     if (!front && i.hull < 0.5) { nn = -nn; }
     let tt = normalize(i.t.xyz - nn * dot(nn, i.t.xyz));
@@ -1368,7 +1451,8 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         wc *= min(1.0, 1.0 / max(max(wc.r, wc.g), max(wc.b, 1e-4)));
         col += wc * (1.0 - tb.a);
     } else {
-        col += emit;
+        // environment_simple's self-illum: G-buffer saturate(z * 0.1), lit as albedo * it * 10.
+        col += emit + select(vec3<f32>(0.0), base.rgb * saturate(i.c.a * 0.1) * 10.0, simple);
     }
     if (g.fog.w > 1.5 && g.fog.w < 2.5) {
         // S2FM_DEBUG=light: emitted light only, windows red, other emissives green.
@@ -3078,6 +3162,26 @@ const BAKED: f32 = 1.0;
 #[cfg(test)]
 mod tests {
     use super::{PACKED, STRIDE, average, bc3, is_bc, pack};
+    #[test]
+    fn vertex_tint_follows_each_shader() {
+        use super::Paint;
+        let c = [0.5, 1.0, 0.0, 0.5];
+        let lin = crate::vmat::srgb_to_linear(0.5) as f64;
+        let near = |a: [f64; 4], b: [f64; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6);
+        assert!(near(
+            Paint::Blend.tint(c, [0.0; 4], [0.2; 3]),
+            [(1.0 + lin) / 2.0, 1.0, 0.5, 1.0]
+        ));
+        let s = Paint::Simple.tint([1.0, 1.0, 1.0, 1.0], [0.7, 0.0, 3.0, 0.5], [0.2, 1.0, 1.0]);
+        assert!(near(s, [0.6, 1.0, 1.0, 3.0]));
+        assert!(near(
+            Paint::Pbr.tint(c, [1.0; 4], [1.0; 3]),
+            [lin, 1.0, 0.0, 0.5]
+        ));
+        assert_eq!(Paint::None.tint(c, [1.0; 4], [1.0; 3]), [1.0; 4]);
+        assert_eq!(Paint::Raw.tint(c, [1.0; 4], [1.0; 3]), c);
+    }
+
     #[test]
     fn the_shader_validates() {
         let m = wgpu::naga::front::wgsl::parse_str(&super::SHADER.replace("BLOOM_STRENGTH", "0.5"))
