@@ -1120,14 +1120,17 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         }
         col = npr_light(base.rgb, metal, rough, n, v, ao, i.actor, m.npr.yzw, m.npr.x > 1.5, occ);
     } else if (i.lm.x >= 0.0 && g.lm.z > 0.0) {
-        // Source 2 SH2 lightmap (Source2Viewer lighting.slang, luminance mode, zonal term left
-        // out): DC irradiance plus an L1 band whose direction is the packed texture. The result
-        // already holds the diffuse 1/pi.
+        // Source 2 SH2 lightmap (Source2Viewer lighting.slang, luminance mode): DC irradiance,
+        // an L1 band whose direction is the packed texture, and a zonal term along it. The
+        // result already holds the diffuse 1/pi.
         let uvc = (i.lm - g.lm.xy) * g.lm.zw;
         let dc = textureSampleLevel(lm_dc, lm_s, uvc, 0.0).rgb;
         let u = textureSampleLevel(lm_dir, lm_s, uvc, 0.0).rgb * 2.0 - 1.0;
         let band = vec3<f32>(-u.z, -u.x, u.y) * sqrt(3.0);
-        let irr = max(dc * (0.886227 + 1.023328 * dot(band, n)) / PI, vec3<f32>(0.0));
+        let r = length(band);
+        let ca = dot(band / max(r, 1e-5), n);
+        let zonal = dc * r * (0.08 + 0.6 * r) * 0.25 * sqrt(5.0 / (16.0 * PI)) * (3.0 * ca * ca - 1.0);
+        let irr = max(dc * (0.886227 + 1.023328 * dot(band, n)) / PI + zonal, vec3<f32>(0.0));
         col = (diffuse + f0 * (1.0 - rough) * 0.5) * irr * g.sun.w;
         // S2FM_DEBUG=irr: the lightmap irradiance on white.
         if (g.fog.w > 2.5) { return vec4<f32>(irr * g.sun.w, 1.0); }
