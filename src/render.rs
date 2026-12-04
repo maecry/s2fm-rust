@@ -28,13 +28,16 @@ enum Alpha {
 
 struct Material {
     name: String,
-    /// base colour, normal, ORM, emissive image files.
+    /// base colour, normal, ORM, emissive, world overlay image files.
     /// Windows: layers 1, 3 and 2 (`<vmat>.layerN`) in base, ORM and emissive.
-    images: [Option<PathBuf>; 4],
+    images: [Option<PathBuf>; 5],
     /// base colour factor, emissive factor (w = 1: emissive image is a self-illum mask), (metallic, roughness, alpha cutoff, unlit),
     /// window (1 = window, layer 2 on uv1, layer 3 on uv1, layer 3 vertex colour strength),
-    /// window layer 3 glow (w: layer 2 vertex colour strength).
-    params: [[f32; 4]; 5],
+    /// window layer 3 glow (w: layer 2 vertex colour strength),
+    /// then for environment_blend/layer, layer 1's albedo: contrast, saturation, brightness
+    /// (w = 1: on), colour tint (linear), world overlay (brightness contrast, darkness contrast,
+    /// 1 / tiling, strength).
+    params: [[f32; 4]; 8],
     alpha: Alpha,
     two_sided: bool,
 }
@@ -55,6 +58,11 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
     if base[..3] == [0.0; 3] {
         base[..3].copy_from_slice(&[1.0; 3]);
     }
+    // For world geometry the export's factor is the aggregate draw's tint (m_vTintColor; one
+    // material copy per tint); the vmat's own layer tint is applied in the shader on top.
+    let layered = layer_albedo(file, &m["extras"]["vmat"]);
+    let (layer, overlay) = layered.unzip();
+    let [acsb, tint, ov] = layer.unwrap_or([[0.0; 4]; 3]);
     Material {
         name: m["name"].as_str().unwrap_or_default().to_string(),
         images: [
@@ -62,6 +70,7 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
             g.image(file, &m["normalTexture"]),
             g.image(file, &pbr["metallicRoughnessTexture"]),
             emissive.clone(),
+            overlay.flatten(),
         ],
         params: [
             base,
@@ -91,10 +100,64 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
             ],
             [0.0; 4],
             [0.0; 4],
+            acsb,
+            tint,
+            ov,
         ],
         alpha,
         two_sided: m["doubleSided"].as_bool().unwrap_or(false),
     }
+}
+
+/// Layer 1's albedo controls of an environment_blend/environment_layer vmat (glTF extras):
+/// [contrast, saturation, brightness, 1], [tint (linear), 1], [world overlay brightness
+/// contrast, darkness contrast, 1 / tiling, strength], and the overlay image (exported at its
+/// game path under the map folder). None for other shaders.
+fn layer_albedo(file: &Path, vmat: &Json) -> Option<([[f32; 4]; 3], Option<PathBuf>)> {
+    let shader = vmat["ShaderName"].as_str()?;
+    if shader != "environment_blend.vfx" && shader != "environment_layer.vfx" {
+        return None;
+    }
+    let num = |k: &str, d: f64| vmat["FloatParams"][k].as_f64().unwrap_or(d) as f32;
+    let int = |k: &str, d: i64| vmat["IntParams"][k].as_i64().unwrap_or(d);
+    let vec = |k: &str, d: [f32; 4]| -> [f32; 4] {
+        std::array::from_fn(|i| {
+            vmat["VectorParams"][k]
+                .get(i)
+                .and_then(Json::as_f64)
+                .map_or(d[i], |x| x as f32)
+        })
+    };
+    let [con, sat, bri, _] = vec("g_vAlbedoContrastSaturationBrightness1", [1.0; 4]);
+    // The tint mask is packed into the colour texture's alpha, which the export drops: a
+    // constant mask is used as is.
+    // shortcut: a textured tint mask counts as all on; export the mask if tinted trim shows wrong.
+    let mask = if int("g_bMaskColorTint1", 0) != 0 {
+        vec("TextureTintMask1", [1.0; 4])[0]
+    } else {
+        1.0
+    };
+    let t = vec("g_vColorTint1", [1.0; 4]);
+    let lin = |c: f32| crate::vmat::srgb_to_linear(c);
+    let tint = [lin(t[0]), lin(t[1]), lin(t[2]), mask];
+    let overlay = (int("F_WORLD_OVERLAY", 0) != 0)
+        .then(|| vmat["TextureParams"]["g_tColorWorldOverlay"].as_str())
+        .flatten()
+        .map(|t| {
+            let dir = file.parent().unwrap_or(Path::new("."));
+            dir.join(Path::new(t).with_extension("png"))
+        })
+        .filter(|p| p.exists());
+    let ov = match overlay {
+        Some(_) => [
+            num("g_flWorldOverlayBrightnessContrast", 1.0),
+            num("g_flWorldOverlayDarknessContrast", 1.0),
+            1.0 / num("g_flWorldOverlayTiling", 512.0).max(1.0),
+            num("g_flWorldOverlayStrength1", 1.0),
+        ],
+        None => [0.0; 4],
+    };
+    Some(([[con, sat, bri, 1.0], tint, ov], overlay))
 }
 
 /// One glTF file's triangles in Source inches, and its draws (material, first index, count, centre).
@@ -419,6 +482,7 @@ fn windows(mats: &mut [Material], dir: &Path) {
             None,
             Some(p.with_extension("layer3")),
             Some(p.with_extension("layer2")),
+            None,
         ];
         let k = WINDOW_GLOW;
         m.params[0] = [1.0; 4];
@@ -620,7 +684,10 @@ struct G {
     curve1: vec4<f32>,
     lm: vec4<f32>,          // atlas uv of the lightmap cut's corner, 1 / its size (0: none)
 };
-struct M { base: vec4<f32>, emissive: vec4<f32>, p: vec4<f32>, win: vec4<f32>, glow3: vec4<f32> };
+struct M {
+    base: vec4<f32>, emissive: vec4<f32>, p: vec4<f32>, win: vec4<f32>, glow3: vec4<f32>,
+    acsb: vec4<f32>, tint: vec4<f32>, overlay: vec4<f32>,
+};
 @group(0) @binding(0) var<uniform> g: G;
 @group(0) @binding(2) var lm_dc: texture_2d<f32>;
 @group(0) @binding(3) var lm_dir: texture_2d<f32>;
@@ -631,6 +698,7 @@ struct M { base: vec4<f32>, emissive: vec4<f32>, p: vec4<f32>, win: vec4<f32>, g
 @group(1) @binding(3) var t_orm: texture_2d<f32>;
 @group(1) @binding(4) var t_emit: texture_2d<f32>;
 @group(1) @binding(5) var s: sampler;
+@group(1) @binding(6) var t_overlay: texture_2d<f32>;
 
 struct VO {
     @builtin(position) pos: vec4<f32>,
@@ -666,12 +734,42 @@ fn ggx(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32, f0: vec3<f32>) -> v
     return d * vis * f;
 }
 
+// environment_blend.vfx layer 1: contrast/saturation/brightness, colour tint, then the world
+// overlay: a texture projected along the two most facing world axes, as a signed (2x - 1)
+// brighten/darken through its contrast curves.
+fn layer_albedo(c0: vec3<f32>, w: vec3<f32>, n0: vec3<f32>) -> vec3<f32> {
+    if (m.acsb.w < 0.5) { return c0; }
+    var c = max((c0 - 0.5) * m.acsb.x + 0.5, vec3<f32>(0.0));
+    let l = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    c = (l + (c - l) * m.acsb.y) * m.acsb.z;
+    c = mix(c, c * m.tint.rgb, m.tint.w);
+    if (m.overlay.w <= 0.0) { return c; }
+    let a = abs(normalize(n0));
+    // Major and second axes, and how much each faces the surface.
+    var k1 = 2; var k2 = 0;
+    if (a.x >= a.y && a.x >= a.z) { k1 = 0; k2 = select(2, 1, a.y > a.z); }
+    else if (a.y >= a.z) { k1 = 1; k2 = select(2, 0, a.x > a.z); }
+    else { k1 = 2; k2 = select(1, 0, a.x > a.y); }
+    let wt = clamp((vec2<f32>(a[k1], a[k2]) - 0.5773) * 2.3657, vec2<f32>(0.0), vec2<f32>(1.0));
+    let wn = wt / max(wt.x + wt.y, 1e-4);
+    let o = (mix(overlay_tex(w, k1), overlay_tex(w, k2), wn.y) * 2.0) - 1.0;
+    let bc = m.overlay.x; let dc = m.overlay.y;
+    let f = max(vec3<f32>(0.0), (1.0 - pow(1.0 - max(o, vec3<f32>(0.0)), vec3<f32>(bc))) * bc
+        + (pow(1.0 + min(o, vec3<f32>(0.0)), vec3<f32>(dc)) - 1.0) * dc + 1.0);
+    return mix(c, c * f, m.overlay.w);
+}
+fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
+    var uv = w.yz;
+    if (k == 1) { uv = w.xz; } else if (k == 2) { uv = w.xy; }
+    return textureSample(t_overlay, s, vec2<f32>(uv.x, -uv.y) * m.overlay.z).rgb;
+}
+
 @fragment fn fs(i: VO, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // Windows (m.win.x = 1): base is layer 1 (alpha = where it covers the window), emissive
     // the shade (layer 2, alpha = its coverage), ORM the interior light (layer 3, linear).
     let win = m.win.x > 0.5;
     let tb = textureSample(t_base, s, i.uv);
-    let base = tb * m.base * i.c;
+    let base = vec4<f32>(layer_albedo(tb.rgb, i.w, i.n), tb.a) * m.base * i.c;
     if (m.p.z >= 0.0 && base.a < m.p.z) { discard; }
     let es = textureSample(t_emit, s, select(i.uv, i.uv1, m.win.y > 0.5));
     // emissive.w = 1: the emissive image is a self-illum mask over the albedo.
@@ -1114,6 +1212,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             tex_entry(2, true),
             tex_entry(3, true),
             tex_entry(4, true),
+            tex_entry(6, true),
             wgpu::BindGroupLayoutEntry {
                 binding: 5,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -1212,6 +1311,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         [128, 128, 255, 255],
         [255, 255, 255, 255],
         [255, 255, 255, 255],
+        [128, 128, 128, 255],
     ];
     let mut binds = Vec::new();
     for m in &mats {
@@ -1270,6 +1370,10 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(view(4)),
                 },
             ],
         }));

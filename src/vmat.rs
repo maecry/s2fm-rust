@@ -150,7 +150,7 @@ pub fn layer(vmat: &Path, n: u32) -> Option<image::RgbaImage> {
     }))
 }
 
-fn srgb_to_linear(v: f32) -> f32 {
+pub fn srgb_to_linear(v: f32) -> f32 {
     if v <= 0.04045 {
         v / 12.92
     } else {
