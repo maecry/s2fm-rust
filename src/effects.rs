@@ -969,6 +969,92 @@ fn explode_spray(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
     }
 }
 
+/// ratking_standard_bearer_explode_aoe.vpcf (a child of the banner's explosion): 52 particles
+/// at once on an even ring wave of 50 an orbit, 1 over control point 0, from radius 0.2 times
+/// control point 1's x (`size`) thrown out at 8 times it, drag 0.11, held within `size` of
+/// control point 0 (C_OP_ConstrainDistance), living 2 s; radius 50; alpha a curve over particle
+/// number (0 -> 1 -> 0) times one over its life (1 until 0.1, 0 by 0.78); colour a gradient
+/// over its life ([255 182 114], [164 109 28] at 0.26, [54 33 16]); its normal its velocity's
+/// way (out), so its ropes stand upright; field 18 (V over 500) its number normalized times
+/// 2000. Two added ropes through them: radius scale 3, beam_target replaced by its gradient
+/// across (black at 0.02, white over 0.22..0.75, black at 0.97) times
+/// noise_voronoi_tiled_alphatest scrolling in U at -0.5 a second (shape 17); radius scale 0.2,
+/// drifter_tracer_single_beam times overbright 8 times 1 + add self 1 (shape 18).
+/// shortcut: straight between particles (tessellation 6..16 not drawn); the single beam as its
+/// mean profile across.
+fn explode_aoe(p0: [f32; 3], size: f32, age: f32, out: &mut Vec<Sprite>) {
+    const ALONG: &[Key] = &[
+        [0.0, 0.0, 15.9766, 15.9766],
+        [0.062592, 1.0, 1.11938, 1.11938],
+        [0.893352, 1.0, -1.06677, -1.06677],
+        [1.0, 0.0, -9.37665, -9.37665],
+    ];
+    const ALPHA: &[Key] = &[
+        [0.0, 1.0, 0.0, 0.0],
+        [0.09581, 1.0, -1.70522, -1.70522],
+        [0.259486, 0.55752, -2.36159, -2.36159],
+        [0.48504, 0.0808, -1.07016, -1.07016],
+        [0.780455, 0.0, 0.0, 0.0],
+    ];
+    let x = age / 2.0;
+    if x >= 0.780455 {
+        return;
+    }
+    // The ring's radius: Verlet from 0.2 size at 8 size a second, drag 0.11, at most size.
+    let dt = 1.0 / 30.0;
+    let (mut r, mut m) = (0.2 * size, 8.0 * size * dt);
+    let mut left = age;
+    while left > 0.0 {
+        let step = left.min(dt);
+        m *= 0.89f32.powf(30.0 * step) * step / dt;
+        r = (r + m).min(size);
+        left -= step;
+    }
+    let lin = |c: f32| crate::vmat::srgb_to_linear(c / 255.0);
+    let stops = [
+        (0.0f32, [255.0f32, 182.0, 114.0]),
+        (0.263566, [164.0, 109.0, 28.0]),
+        (1.0, [54.0, 33.0, 16.0]),
+    ];
+    let i = if x < stops[1].0 { 1 } else { 2 };
+    let w = (x - stops[i - 1].0) / (stops[i].0 - stops[i - 1].0);
+    let c = [0, 1, 2].map(|k| lin(stops[i - 1].1[k] + (stops[i].1[k] - stops[i - 1].1[k]) * w));
+    let fade = curve(ALPHA, x).clamp(0.0, 1.0);
+    let at = |n: f32| {
+        let a = std::f32::consts::TAU * n / 50.0;
+        [p0[0] + r * a.cos(), p0[1] + r * a.sin(), p0[2] + 1.0]
+    };
+    let mut line = Vec::new();
+    for n in 0..51u32 {
+        let (q0, q1) = (at(n as f32), at(n as f32 + 1.0));
+        let t = (n as f32 + 0.5) / 51.0;
+        let alpha = curve(ALONG, t).clamp(0.0, 1.0) * fade;
+        let pos = [0, 1, 2].map(|k| 0.5 * (q0[k] + q1[k]));
+        let half = [0, 1, 2].map(|k| 0.5 * (q1[k] - q0[k]));
+        let v = n as f32 / 51.0 * 2000.0 / 500.0;
+        // V (thousandths) and the voronoi's U scroll (the fraction) packed in axis.w.
+        let scroll = (-0.5 * age).rem_euclid(1.0).min(0.999);
+        out.push(Sprite {
+            pos,
+            size: 150.0,
+            colour: [c[0] * alpha, c[1] * alpha, c[2] * alpha, 17.0],
+            axis: [half[0], half[1], half[2], (v * 1000.0).floor() + scroll],
+        });
+        line.push(Sprite {
+            pos,
+            size: 10.0,
+            colour: [
+                c[0] * alpha * 16.0,
+                c[1] * alpha * 16.0,
+                c[2] * alpha * 16.0,
+                18.0,
+            ],
+            axis: [half[0], half[1], half[2], 0.0],
+        });
+    }
+    out.append(&mut line);
+}
+
 /// The cast spiral's textures (`cast_spiral`), under the particle-textures export:
 /// beam_jagged_03, noise_voronoi_tiled_alphatest and drifter_tracer_thin_beam.
 pub const SPIRAL_TEXTURES: [&str; 3] = [
@@ -1285,7 +1371,8 @@ fn nibble_glow(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
 /// alpha-blended rope strip along `axis.xyz` (rgb premultiplied): half length `axis.w`, half
 /// width `size`, 8 + 0.9 alpha a lit smoke puff facing the camera (rgb premultiplied, times
 /// the light there; faded by size on screen from axis.x to axis.y when axis.y is set, its
-/// texture at UV scale axis.w, 0 taken as 1), 16 + 0.9 alpha a water spray facing the camera
+/// texture at UV scale axis.w, 0 taken as 1), 17 and 18 the explosion aoe's upright added
+/// rope steps (`explode_aoe`: half the step in axis.xyz, half width `size`), 16 + 0.9 alpha a water spray facing the camera
 /// (`explode_spray`: as 15, water_splash_shear's frames), 15 + 0.9 alpha a water splash facing the camera
 /// (`explode_splash`: rolled by axis.x, its frame axis.w, colour unpremultiplied), 13 + 0.9 alpha and 14 + 0.9 alpha the cast
 /// spiral's upright rope steps (`cast_spiral`: half the step in axis.xyz, half width `size`,
@@ -1798,6 +1885,7 @@ impl System {
                         explode_streaks(f(p0), size, age as f32, self.el as u32, out);
                         explode_splash(f(p0), size, age as f32, self.el as u32, out);
                         explode_spray(f(p0), age as f32, self.el as u32, out);
+                        explode_aoe(f(p0), size, age as f32, out);
                         continue;
                     }
                     let name = self.file.rsplit('/').next().unwrap_or("");

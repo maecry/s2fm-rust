@@ -2335,12 +2335,13 @@ struct SO {
     let e = normalize(g.eye.xyz - p);
     var w: vec3<f32>;
     var fade = 1.0;
-    if (c.a < 0.5 || (c.a > 3.5 && c.a < 4.5) || (c.a > 7.95 && c.a < 11.95) || c.a > 14.95) {
+    if (c.a < 0.5 || (c.a > 3.5 && c.a < 4.5) || (c.a > 7.95 && c.a < 11.95)
+        || (c.a > 14.95 && c.a < 16.95)) {
         var r = cross(e, vec3<f32>(0.0, 0.0, 1.0));
         if (length(r) < 1e-4) { r = vec3<f32>(1.0, 0.0, 0.0); }
         r = normalize(r);
         // The nibble icon rolls by axis.x.
-        let ro = select(0.0, axis.x, (c.a > 8.95 && c.a < 9.95) || c.a > 14.95);
+        let ro = select(0.0, axis.x, (c.a > 8.95 && c.a < 9.95) || (c.a > 14.95 && c.a < 16.95));
         let qr = vec2<f32>(q.x * cos(ro) - q.y * sin(ro), q.x * sin(ro) + q.y * cos(ro));
         w = p + (r * qr.x + cross(r, e) * qr.y) * size;
         if (c.a > 7.95 && c.a < 8.95 && axis.y > 0.0) {
@@ -2348,7 +2349,7 @@ struct SO {
             let rd = size / max(distance(g.eye.xyz, p), 1e-3);
             fade = saturate((axis.y - rd) / (axis.y - axis.x));
         }
-        if (c.a > 14.95) {
+        if (c.a > 14.95 && c.a < 16.95) {
             // A water splash, faded by size on screen from 0.1 to 0.4.
             let rd = size / max(distance(g.eye.xyz, p), 1e-3);
             fade = select(saturate((0.4 - rd) / 0.3), saturate((0.3 - rd) / 0.2), c.a > 15.95);
@@ -2393,7 +2394,7 @@ struct SO {
     // A smoke puff's alpha is packed in c.a (8 + 0.9 alpha).
     let base = floor(c.a + 0.05);
     o.c = vec4<f32>(c.rgb * fade, select(c.a, base + (c.a - base) * fade,
-        (c.a > 7.95 && c.a < 8.95) || c.a > 14.95));
+        (c.a > 7.95 && c.a < 8.95) || (c.a > 14.95 && c.a < 16.95)));
     // The puddle's darkness, or (rope strips) whether the beam's texture layers apply.
     o.dark = select(axis.w, axis.z, c.a > 5.5 && c.a < 6.5);
     o.w = w;
@@ -2419,6 +2420,22 @@ fn rope_lookup(x: f32, layers: f32) -> f32 {
 }
 
 @fragment fn fs_sprite(i: SO) -> @location(0) vec4<f32> {
+    if (i.c.a > 16.95) {
+        // The explosion aoe's ropes (effects::explode_aoe), U across (0 at the bottom), added.
+        let u = i.q.y * 0.5 + 0.5;
+        if (i.c.a > 17.95) {
+            // drifter_tracer_single_beam: its mean alpha across (a peak of 0.92 at the middle,
+            // half by 0.06 out), kept to its mean 0.205.
+            let d = (u - 0.5) / 0.08;
+            return vec4<f32>(i.c.rgb * 1.45 * exp(-d * d), 0.0);
+        }
+        // beam_target's gradient across times the voronoi's luma (taken as sRGB), scrolled.
+        let gr = saturate((u - 0.020672) / 0.196382) * saturate((0.966408 - u) / 0.219638);
+        let n = floor(i.dark);
+        let v = n / 1000.0 + (i.q.x * 0.5 + 0.5) * 0.078431;
+        let vo = textureSampleLevel(vor_t, sky_s, vec2<f32>(u + (i.dark - n), v), 0.0).r;
+        return vec4<f32>(i.c.rgb * gr * pow(vo, 2.2), 0.0);
+    }
     if (i.c.a > 15.95) {
         // A water spray (effects::explode_spray): water_splash_shear's frame i.dark from its
         // 4 x 4 atlas (luma taken as sRGB, alpha), alpha blended premultiplied.
