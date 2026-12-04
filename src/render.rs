@@ -890,6 +890,108 @@ struct VO {
 @group(0) @binding(9) var scene_depth: texture_depth_2d;
 @group(0) @binding(10) var sky_t: texture_2d<f32>;
 @group(0) @binding(11) var sky_s: sampler;
+// Screen-space ambient occlusion (fs_gtao, then fs_ao_blur): 1 open, 0 closed.
+@group(0) @binding(12) var ao_t: texture_2d<f32>;
+@group(0) @binding(13) var ao_in: texture_2d<f32>;
+
+// Deadlock's SSAO is XeGTAO (Intel, MIT; shaders/vfx/xegtao, CXeGTAORenderer in client.dll),
+// its depth prefilter showing the stock constants: radius multiplier 1.457, falloff 0.615.
+// shortcut: the effect radius is set in client.dll code, not found; 30 units (materials/dev/
+// ssao.vmat's sample radius) stands in. Depth-made normals, 8 slices x 4 steps with per-pixel
+// noise and a depth-aware blur in place of its Hilbert noise and edge denoiser.
+const AO_RADIUS: f32 = 30.0;
+const AO_SLICES: i32 = 8;
+const AO_STEPS: i32 = 4;
+// The view-space position (x right, y up, z forward, inches) at pixel `ip`.
+fn view_at(ip: vec2<i32>) -> vec3<f32> {
+    let size = vec2<f32>(textureDimensions(scene_depth));
+    let q = clamp(ip, vec2<i32>(0), vec2<i32>(size) - 1);
+    let z = g.clip[2].w / max(textureLoad(scene_depth, q, 0), 1e-9);
+    let ndc = (vec2<f32>(q) + 0.5) / size * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+    return vec3<f32>(ndc.x * z / length(g.clip[0].xyz), ndc.y * z / length(g.clip[1].xyz), z);
+}
+@fragment fn fs_gtao(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
+    let ip = vec2<i32>(fp.xy);
+    if (textureLoad(scene_depth, ip, 0) <= 0.0) { return vec4<f32>(1.0); }
+    let p = view_at(ip);
+    let v = normalize(-p);
+    // The normal from the flatter of each pair of neighbours.
+    let l = view_at(ip - vec2<i32>(1, 0)); let r = view_at(ip + vec2<i32>(1, 0));
+    let u = view_at(ip - vec2<i32>(0, 1)); let d = view_at(ip + vec2<i32>(0, 1));
+    let dx = select(p - l, r - p, abs(r.z - p.z) < abs(p.z - l.z));
+    let dy = select(d - p, p - u, abs(p.z - u.z) < abs(d.z - p.z));
+    var n = normalize(cross(dx, dy));
+    if (dot(n, v) < 0.0) { n = -n; }
+    let radius = AO_RADIUS * 1.457;
+    let falloff_range = 0.615 * radius;
+    let falloff_mul = -1.0 / falloff_range;
+    let falloff_add = radius * (1.0 - 0.615) / falloff_range + 1.0;
+    let px = p.z * 2.0 / (length(g.clip[0].xyz) * f32(textureDimensions(scene_depth).x));
+    let ss_radius = radius / px;
+    if (ss_radius < 1.0) { return vec4<f32>(1.0); }
+    let min_s = 1.3 / ss_radius;
+    // Interleaved gradient noise for the slice angle and the step offset.
+    let noise = fract(52.9829189 * fract(dot(fp.xy, vec2<f32>(0.06711056, 0.00583715))));
+    let noise2 = fract(noise + 0.618034);
+    var vis = 0.0;
+    for (var sl = 0; sl < AO_SLICES; sl++) {
+        let phi = (f32(sl) + noise) / f32(AO_SLICES) * 3.14159265;
+        let dir = vec3<f32>(cos(phi), sin(phi), 0.0);
+        let omega = vec2<f32>(cos(phi), -sin(phi)) * ss_radius;
+        let ortho = dir - dot(dir, v) * v;
+        let axis = normalize(cross(ortho, v));
+        let pn = n - axis * dot(n, axis);
+        let pn_len = length(pn);
+        let sign_n = sign(dot(ortho, pn));
+        let cos_n = saturate(dot(pn, v) / max(pn_len, 1e-5));
+        let an = sign_n * acos(cos_n);
+        let low0 = cos(an + 1.5707963);
+        let low1 = cos(an - 1.5707963);
+        var hc0 = low0;
+        var hc1 = low1;
+        for (var st = 0; st < AO_STEPS; st++) {
+            var t = (f32(st) + noise2) / f32(AO_STEPS);
+            t = t * t + min_s;
+            let off = vec2<i32>(round(t * omega));
+            let d0 = view_at(ip + off) - p;
+            let d1 = view_at(ip - off) - p;
+            let l0 = length(d0); let l1 = length(d1);
+            let w0 = saturate(l0 * falloff_mul + falloff_add);
+            let w1 = saturate(l1 * falloff_mul + falloff_add);
+            hc0 = max(hc0, mix(low0, dot(d0 / max(l0, 1e-5), v), w0));
+            hc1 = max(hc1, mix(low1, dot(d1 / max(l1, 1e-5), v), w1));
+        }
+        let h0 = -acos(clamp(hc1, -1.0, 1.0));
+        let h1 = acos(clamp(hc0, -1.0, 1.0));
+        let arc0 = (cos_n + 2.0 * h0 * sin(an) - cos(2.0 * h0 - an)) / 4.0;
+        let arc1 = (cos_n + 2.0 * h1 * sin(an) - cos(2.0 * h1 - an)) / 4.0;
+        vis += mix(pn_len, 1.0, 0.05) * (arc0 + arc1);
+    }
+    vis = max(pow(saturate(vis / f32(AO_SLICES)), 2.2), 0.03);
+    return vec4<f32>(vis);
+}
+// 4x4 average over neighbours at about the same depth (the noise repeats over a few pixels).
+@fragment fn fs_ao_blur(@builtin(position) fp: vec4<f32>) -> @location(0) vec4<f32> {
+    let ip = vec2<i32>(fp.xy);
+    let size = vec2<i32>(textureDimensions(ao_in));
+    let z = view_at(ip).z;
+    var sum = 0.0;
+    var wsum = 0.0;
+    for (var y = -2; y < 2; y++) {
+        for (var x = -2; x < 2; x++) {
+            let q = clamp(ip + vec2<i32>(x, y), vec2<i32>(0), size - 1);
+            let w = select(0.0, 1.0, abs(view_at(q).z - z) < 0.03 * z + 1.0);
+            sum += textureLoad(ao_in, q, 0).r * w;
+            wsum += w;
+        }
+    }
+    return vec4<f32>(sum / max(wsum, 1e-5));
+}
+// Multi-bounce AO (Jimenez et al.): occlusion of a surface of this albedo, as Deadlock's shaders.
+fn multi_bounce(albedo: vec3<f32>, a: f32) -> vec3<f32> {
+    return ((albedo * 2.0404 - 0.3324) * a - (albedo * 4.7951 - 0.6417)) * a * a
+        + (albedo * 2.7552 + 0.6903) * a;
+}
 // The sky panorama toward d (Source axes; equirectangular, -x at its middle), blurred by lod.
 fn sky_at(d: vec3<f32>, lod: f32) -> vec3<f32> {
     let n = normalize(d);
@@ -983,14 +1085,17 @@ fn at_luminance(c: vec3<f32>, avg: vec3<f32>, lum: f32) -> vec3<f32> {
 // shortcut: no direct lights (the map's light_environment is 0) and no rim mask (the export has
 // no g_tTintMaskRimLightMask: taken as 1).
 fn npr_light(albedo: vec3<f32>, metal: f32, rough: f32, n: vec3<f32>, v: vec3<f32>, ao: f32,
-             actor: f32, tcol: vec3<f32>, nospec: bool, occ: f32) -> vec3<f32> {
+             actor: f32, tcol: vec3<f32>, nospec: bool, occ: f32, ssao: f32) -> vec3<f32> {
     let a = u32(actor) * 6u;
     let exposure = g.curve1.w;
     // As client.dll sets g_vNPRPrimaryLightDirection: straight up, leaning 0.35 (the camera
     // weight) toward the camera, horizontally.
     let h = normalize(vec3<f32>(-g.fog_range.zw, 1e-8));
     let l = normalize(mix(vec3<f32>(0.0, 0.0, 1.0), h, 0.35));
-    let s0 = saturate((0.5 + 0.5 * dot(l, n)) * ao * 2.0 - 0.5);
+    // g_vNPRDfaoInfluenceRange [0.4 1]: the screen AO darkens the step at most to 0.4.
+    let step_ao = min(ao, saturate(ssao) * 0.6 + 0.4);
+    let s0 = saturate((0.5 + 0.5 * dot(l, n)) * step_ao * 2.0 - 0.5);
+    let ao2 = ao * ssao;
     // Step sharpness 0.9: a gain curve around 0.5.
     let f = fract(s0);
     let k = 1.0 / (1.0 - 0.9);
@@ -1006,8 +1111,7 @@ fn npr_light(albedo: vec3<f32>, metal: f32, rough: f32, n: vec3<f32>, v: vec3<f3
     let bounce = at_luminance(cube_at(a, d), avg, lum)
         + at_luminance(cubes[a + 2u].rgb, avg, 1.0 / exposure) * tcol * (1.0 - (t + 0.5) * 0.5);
     // Multi-bounce AO, blended in at the diffuse PBR blend (0.25).
-    let mb = ((albedo * 2.0404 - 0.3324) * ao - (albedo * 4.7951 - 0.6417)) * ao * ao
-        + (albedo * 2.7552 + 0.6903) * ao;
+    let mb = multi_bounce(albedo, ao2);
     // Specular: the game reflects its cubemap scaled to the bounce's brightness; taken here as
     // the bounce itself through an analytic environment BRDF (Karis), with the shader's specular
     // occlusion, and none on fully rough texels when the material asks.
@@ -1016,7 +1120,7 @@ fn npr_light(albedo: vec3<f32>, metal: f32, rough: f32, n: vec3<f32>, v: vec3<f3
     let r = rough * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
     let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
     let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
-    var gate = saturate((pow(nv + ao, rough * rough) - 1.0) + ao);
+    var gate = saturate((pow(nv + ao2, rough * rough) - 1.0) + ao2);
     var keep_metal = 1.0;
     if (nospec) {
         keep_metal = saturate((rough - 0.996078) * -255.0 + 1.0);
@@ -1108,6 +1212,19 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     let diffuse = select(base.rgb, wa, win) * (1.0 - metal);
     let f0 = mix(vec3<f32>(0.04), base.rgb, metal);
     let nl = max(dot(n, l), 0.0);
+    // The screen AO, on the surface the depth pre-pass drew (not see-through ones in front).
+    var ssao = 1.0;
+    if (i.hull < 0.5) {
+        let ip = vec2<i32>(i.pos.xy);
+        let near_z = g.clip[2].w / max(textureLoad(scene_depth, ip, 0), 1e-9);
+        let own_z = g.clip[2].w / max(i.pos.z, 1e-9);
+        if (own_z > near_z * 0.98 - 1.0) { ssao = textureLoad(ao_t, ip, 0).r; }
+    }
+    // S2FM_DEBUG=ao: the screen AO.
+    if (g.fog.w > 3.5) { return vec4<f32>(vec3<f32>(ssao), 1.0); }
+    // Indirect diffuse and specular occlusion of map surfaces (deferred_lighting.vfx).
+    let mb_env = multi_bounce(diffuse, ssao);
+    let spec_env = saturate((pow(saturate(dot(n, v)) + ssao, rough * rough) - 1.0) + ssao);
     var col: vec3<f32>;
     if (m.npr.x > 0.5 && i.actor >= 0.0 && cubes[u32(i.actor) * 6u].x >= 0.0) {
         // The rim's depth test (pbr.vfx): the scene 0.5 units out along the normal (tilted up)
@@ -1124,7 +1241,7 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
             let own = near / max(textureLoad(scene_depth, here, 0), 1e-9);
             occ = smoothstep(0.0, 1.0, saturate((far - (2.5 + own)) / 0.5)) * m.rim.x;
         }
-        col = npr_light(base.rgb, metal, rough, n, v, ao, i.actor, m.npr.yzw, m.npr.x > 1.5, occ);
+        col = npr_light(base.rgb, metal, rough, n, v, ao, i.actor, m.npr.yzw, m.npr.x > 1.5, occ, ssao);
     } else if (i.lm.x >= 0.0 && g.lm.z > 0.0) {
         // Source 2 SH2 lightmap (Source2Viewer lighting.slang, luminance mode): DC irradiance,
         // an L1 band whose direction is the packed texture, and a zonal term along it. The
@@ -1137,12 +1254,12 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         let ca = dot(band / max(r, 1e-5), n);
         let zonal = dc * r * (0.08 + 0.6 * r) * 0.25 * sqrt(5.0 / (16.0 * PI)) * (3.0 * ca * ca - 1.0);
         let irr = max(dc * (0.886227 + 1.023328 * dot(band, n)) / PI + zonal, vec3<f32>(0.0));
-        col = (diffuse + f0 * (1.0 - rough) * 0.5) * irr * g.sun.w;
+        col = (diffuse * mb_env + f0 * (1.0 - rough) * 0.5 * spec_env) * irr * g.sun.w;
         // S2FM_DEBUG=irr: the lightmap irradiance on white.
-        if (g.fog.w > 2.5) { return vec4<f32>(irr * g.sun.w, 1.0); }
+        if (g.fog.w > 2.5 && g.fog.w < 3.5) { return vec4<f32>(irr * g.sun.w, 1.0); }
     } else if (i.probe.x >= 0.0) {
         // Baked probe irradiance (per vertex, from the map's light probe volumes).
-        col = (diffuse + f0 * (1.0 - rough) * 0.5) * i.probe * ao * g.sun.w;
+        col = (diffuse * mb_env + f0 * (1.0 - rough) * 0.5 * spec_env) * i.probe * ao * g.sun.w;
     } else {
         // Outside every probe volume: sky from above, a darker bounce from below. The map's
         // light_environment adds no live light (brightness 0), so there is no sun term.
@@ -1469,6 +1586,7 @@ fn target(
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const LDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const AO: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
 /// Renders every frame of the session's shot to `<out>/test%04d.jpeg`. Returns the summary line.
 pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
@@ -1479,6 +1597,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         Ok("paths") => 1.0f32,
         Ok("light") => 2.0,
         Ok("irr") => 3.0,
+        Ok("ao") => 4.0,
         _ => 0.0,
     };
     // S2FM_FRAMES=6,990: draw only these frames (for comparing against SFM plates).
@@ -1711,6 +1830,25 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            tex_entry(12, false),
+        ],
+    });
+    // The AO passes: the view, the scene depth and the previous AO.
+    let ao_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            uniform(0, vf),
+            wgpu::BindGroupLayoutEntry {
+                binding: 9,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            tex_entry(13, false),
         ],
     });
     // The depth pre-pass binds only what the vertex shaders read.
@@ -1891,6 +2029,32 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
     )
     .create_view(&Default::default());
+    // Screen AO: raw (fs_gtao), then blurred (fs_ao_blur), which the scene reads.
+    let ao_usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+    let ao_raw = target(&gpu, w, h, 1, AO, ao_usage).create_view(&Default::default());
+    let ao_final = target(&gpu, w, h, 1, AO, ao_usage).create_view(&Default::default());
+    let ao_bind = |input: &wgpu::TextureView| {
+        d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &ao_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: gbuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&scene_depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: wgpu::BindingResource::TextureView(input),
+                },
+            ],
+        })
+    };
+    // fs_gtao reads no AO; ao_final stands in for its input.
+    let ao_binds = [ao_bind(&ao_final), ao_bind(&ao_raw)];
     let pre_bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &pre_layout,
@@ -1948,6 +2112,10 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             wgpu::BindGroupEntry {
                 binding: 11,
                 resource: wgpu::BindingResource::Sampler(&sky_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 12,
+                resource: wgpu::BindingResource::TextureView(&ao_final),
             },
         ],
     });
@@ -2275,6 +2443,34 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         multiview_mask: None,
         cache: None,
     });
+    let ao_pipe = |entry: &str| {
+        d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(&d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&ao_layout)],
+                immediate_size: 0,
+            })),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_full"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                targets: &[Some(AO.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let ao_pipes = [ao_pipe("fs_gtao"), ao_pipe("fs_ao_blur")];
     let tone = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: None,
         layout: Some(&d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2551,7 +2747,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 }
 
                 let mut enc = d.create_command_encoder(&Default::default());
-                if !actors.is_empty() {
+                {
                     let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: None,
                         color_attachments: &[],
@@ -2585,6 +2781,24 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                             pass.draw_indexed(first..first + count, 0, 0..1);
                         }
                     }
+                }
+                for (k, out) in [&ao_raw, &ao_final].into_iter().enumerate() {
+                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: None,
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: out,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    });
+                    pass.set_bind_group(0, &ao_binds[k], &[]);
+                    pass.set_pipeline(&ao_pipes[k]);
+                    pass.draw(0..3, 0..1);
                 }
                 {
                     let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
