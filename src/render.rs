@@ -2363,7 +2363,11 @@ struct SO {
         // A rope strip: across it the ropes' gradient (black, white over 0.25..0.78, black) in
         // colour times beam_generic_7's alpha (0 at the edges, 1 in the middle), U (0 on the
         // screen's left) scaled by 0.75 and clamped.
-        // shortcut: no noise_flow_warp UV distortion (it softens the bright right edge).
+        // shortcut: fitted to the plate. spritecard's VS (decompiled) applies the scale about
+        // 0.5, (u - 0.5) / scale + 0.5 (scale or 1 / scale from the CPU not traced), which
+        // reads darker (banner 0.196 -> 0.250) without the rest: the default lighting
+        // (m_flDiffuseAmount 1: rgb * (light + self-illum)) and noise_flow_warp's distortion
+        // (uv -= (srgb(d.rg) - 0.5) * 2 * m_flDistortion * 0.125 * d.a). Draw those, then use it.
         // shortcut: beam_generic_7's alpha taken as smoothstep(1 - |2u - 1|) (within 0.04).
         let u = (i.q.y * 0.5 + 0.5) * 0.75;
         let k = saturate(u / 0.25) * saturate((1.0 - u) / 0.22)
