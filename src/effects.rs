@@ -344,12 +344,13 @@ impl Rope {
     }
 }
 
-/// ratking_ratswarm_debuff.vpcf's ring, its glowing C_OP_RenderRopes (add self 1, overbright
-/// 2, colour [118 90 61]): 40 particles 6 above control point 0 on a C_INIT_RingWave of 30 per
+/// ratking_ratswarm_debuff.vpcf's ring, its two C_OP_RenderRopes (spritecard, alpha blended,
+/// unlit: diffuse 0, self-illum 1): a black one (colour scale 0) under one in the system's
+/// colour [118 90 61] times overbright 2 times (1 + add self 1): 40 particles 6 above control point 0 on a C_INIT_RingWave of 30 per
 /// orbit, radius 20 -> 45 as control point 3's x (the stacks) goes 0 -> 5, rope radius that x
 /// through a curve (C_OP_SetFloat), alpha a curve over particle number times one over the
 /// collection age.
-/// shortcut: the dark rope under it, the dust, rat models and UV distortion left out, the
+/// shortcut: the dust, rat models and UV distortion left out, the
 /// voronoi texture taken as its mean; the ring starts on +x (its control point 5 orientation
 /// not read); eight straight strips a span.
 fn swarm_ring(p0: [f32; 3], stacks: f32, age: f32, out: &mut Vec<Sprite>) {
@@ -376,7 +377,8 @@ fn swarm_ring(p0: [f32; 3], stacks: f32, age: f32, out: &mut Vec<Sprite>) {
     let w = curve(WIDTH, stacks);
     // Overbright 2 times the voronoi texture through its colour lookup, 0.315 on average
     // (linear).
-    let k = 2.0 * 0.315 * curve(AGE, age);
+    let k = 2.0 * 2.0 * 0.315;
+    let ka = curve(AGE, age);
     let c = [118.0f32, 90.0, 61.0].map(|c| crate::vmat::srgb_to_linear(c / 255.0) * k);
     let at = |i: f32| {
         let a = i / 30.0 * std::f32::consts::TAU;
@@ -392,24 +394,28 @@ fn swarm_ring(p0: [f32; 3], stacks: f32, age: f32, out: &mut Vec<Sprite>) {
         let al = a0 + (a1 - a0) * (i.fract() + 0.0625);
         let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-        out.push(Sprite {
-            pos: [
-                (a[0] + b[0]) / 2.0,
-                (a[1] + b[1]) / 2.0,
-                (a[2] + b[2]) / 2.0,
-            ],
-            size: w,
-            colour: [c[0] * al, c[1] * al, c[2] * al, 7.0],
-            axis: [d[0] / len, d[1] / len, d[2] / len, len / 2.0],
-        });
+        let al = (al * ka).clamp(0.0, 1.0);
+        for rgb in [[0.0; 3], c] {
+            out.push(Sprite {
+                pos: [
+                    (a[0] + b[0]) / 2.0,
+                    (a[1] + b[1]) / 2.0,
+                    (a[2] + b[2]) / 2.0,
+                ],
+                size: w,
+                colour: [rgb[0] * al, rgb[1] * al, rgb[2] * al, 7.0 + 0.9 * al],
+                axis: [d[0] / len, d[1] / len, d[2] / len, len / 2.0],
+            });
+        }
     }
 }
 
 /// One sprite: centre (inches), size (inches), colour (linear HDR, a = shape: 0 soft disc,
 /// 1 streak along `axis`, 2 ring on the ground, 3 dark ground mark, 4 glowing square card,
 /// 6 an upright rope strip: half length `axis.w`, half width `size`, fading out as its
-/// width on screen goes from `axis.x` to `axis.y` of the screen's height), 7 a rope strip
-/// along `axis.xyz`: half length `axis.w`, half width `size`), axis (xyz; w: a streak's half
+/// width on screen goes from `axis.x` to `axis.y` of the screen's height), 7 + 0.9 alpha an
+/// alpha-blended rope strip along `axis.xyz` (rgb premultiplied): half length `axis.w`, half
+/// width `size`), axis (xyz; w: a streak's half
 /// length, a mark's opacity).
 #[derive(Clone, Copy, Debug)]
 pub struct Sprite {

@@ -2352,12 +2352,13 @@ struct SO {
 }
 @fragment fn fs_sprite(i: SO) -> @location(0) vec4<f32> {
     if (i.c.a > 6.5) {
-        // The rat swarm ring's rope: across it its gradient (black at 0.067, white over
-        // 0.349..0.651, black at 0.946) times beam_generic_7's alpha.
+        // The rat swarm ring's ropes, alpha blended (premultiplied; alpha (a - 7) / 0.9): across
+        // them their gradient (black at 0.067, white over 0.349..0.651, black at 0.946) times
+        // beam_generic_7's alpha.
         let u = i.q.y * 0.5 + 0.5;
         let k = saturate((u - 0.067) / 0.282) * saturate((0.946 - u) / 0.295)
             * smoothstep(0.0, 1.0, 1.0 - abs(2.0 * u - 1.0));
-        return vec4<f32>(i.c.rgb * k, 0.0);
+        return vec4<f32>(i.c.rgb * k, (i.c.a - 7.0) / 0.9 * k);
     }
     if (i.c.a > 5.5) {
         // A rope strip: across it the ropes' gradient (black, white over 0.25..0.78, black) in
