@@ -13,3 +13,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 [features]
 # `s2fm render` draws frames on the GPU; off by default so the CLI and its spec runs stay light.
 render = ["dep:wgpu", "dep:pollster", "dep:image"]
+
+[[example]]
+name = "contact"
+required-features = ["render"]
