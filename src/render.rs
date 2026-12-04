@@ -1604,6 +1604,8 @@ fn effect_light_sums(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, ro
 // are left out: the SFM plate shows none, and adding them reads worse (banner 0.390 -> 0.397).
 @group(0) @binding(27) var ooze_t: texture_2d<f32>;
 @group(0) @binding(28) var ooze_rough_t: texture_2d<f32>;
+// The nibble mark's icon (effects::MARK_ICON's green and alpha channels).
+@group(0) @binding(29) var mark_t: texture_2d<f32>;
 struct Decaled { albedo: vec3<f32>, rough: f32, n: vec3<f32> }
 fn ground_decals(p: vec3<f32>, n0: vec3<f32>, albedo0: vec3<f32>, rough0: f32) -> Decaled {
     var albedo = albedo0;
@@ -2320,7 +2322,11 @@ struct SO {
         var r = cross(e, vec3<f32>(0.0, 0.0, 1.0));
         if (length(r) < 1e-4) { r = vec3<f32>(1.0, 0.0, 0.0); }
         r = normalize(r);
-        w = p + (r * q.x + cross(r, e) * q.y) * size;
+        // The nibble icon rolls by axis.x.
+        let ro = select(0.0, axis.x, c.a > 8.95 && c.a < 9.95);
+        let qr = vec2<f32>(q.x * cos(ro) - q.y * sin(ro), q.x * sin(ro) + q.y * cos(ro));
+        w = p + (r * qr.x + cross(r, e) * qr.y) * size;
+
     } else if (c.a > 6.5) {
         // A rope strip along the axis, facing the camera around it, no end caps.
         var side = cross(axis.xyz, e);
@@ -2346,6 +2352,12 @@ struct SO {
     }
     var o: SO;
     o.pos = vec4<f32>(w, 1.0) * g.clip;
+    if (c.a > 8.95 && c.a < 10.95) {
+        // The nibble mark's m_flDepthBias 50: its depth taken 50 nearer the eye, its size kept.
+        // shortcut: spritecard's own bias formula not traced.
+        let b = vec4<f32>(w + e * 50.0, 1.0) * g.clip;
+        o.pos.z = b.z / b.w * o.pos.w;
+    }
     o.q = q;
     o.c = vec4<f32>(c.rgb * fade, c.a);
     o.dark = axis.w;
@@ -2353,6 +2365,21 @@ struct SO {
     return o;
 }
 @fragment fn fs_sprite(i: SO) -> @location(0) vec4<f32> {
+    if (i.c.a > 9.95) {
+        // A dark disc: glow_large_medium's alpha (1 out to 0.745 of the radius, then a tail
+        // fitted to it: 0.52 at 0.8, 0.16 at 0.9), alpha blended.
+        let r = length(i.q);
+        let k = exp(-max(r - 0.745, 0.0) * 12.0) * (1.0 - smoothstep(0.95, 1.0, r));
+        return vec4<f32>(i.c.rgb * k, k);
+    }
+    if (i.c.a > 8.95) {
+        // The nibble icon (SPRITECARD_TEXTURE_CHANNEL_MIX_GALPHA): rgb its green, alpha its
+        // alpha, alpha blended premultiplied.
+        // shortcut: its UV distortion layer (noise_flow_warp_edges) left out.
+        if (max(abs(i.q.x), abs(i.q.y)) > 1.0) { discard; }
+        let ga = textureSampleLevel(mark_t, sky_s, i.q * vec2<f32>(0.5, -0.5) + 0.5, 0.0).rg;
+        return vec4<f32>(i.c.rgb * ga.x * ga.y, ga.y);
+    }
     if (i.c.a > 7.95) {
         // A lit smoke puff (spritecard: rgb * (light * diffuse 1), alpha blended,
         // premultiplied; alpha (a - 8) / 0.9).
@@ -2885,6 +2912,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             tex_entry(26, true),
             tex_entry(27, true),
             tex_entry(28, true),
+            tex_entry(29, true),
             wgpu::BindGroupLayoutEntry {
                 binding: 23,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3227,6 +3255,14 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         wgpu::TextureFormat::R8Unorm,
         orough.as_raw(),
     );
+    let (mw, mh, mark) = ptex(crate::effects::MARK_ICON)
+        .map(|i| {
+            let i = i.to_rgba8();
+            let ga = i.pixels().flat_map(|p| [p[1], p[3]]).collect::<Vec<u8>>();
+            (i.width(), i.height(), ga)
+        })
+        .unwrap_or_else(|_| (1, 1, vec![0, 0]));
+    let mark_view = tex2d(mw, mh, wgpu::TextureFormat::Rg8Unorm, &mark);
     let decal_views = crate::effects::DECAL_TEXTURES.map(|f| {
         let img = grey(f);
         d.create_texture_with_data(
@@ -3394,6 +3430,10 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             wgpu::BindGroupEntry {
                 binding: 28,
                 resource: wgpu::BindingResource::TextureView(&ooze_rough_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 29,
+                resource: wgpu::BindingResource::TextureView(&mark_view),
             },
         ],
     });
@@ -4356,6 +4396,8 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 for sys in &systems {
                     sys.sprites(doc, &ch, t, &mut sprites);
                 }
+                // The nibble icons over every dark disc, as the plates show them.
+                sprites.sort_by_key(|s| (s.colour[3] > 8.95 && s.colour[3] < 9.95) as u8);
                 sprites.truncate(SPRITES);
                 if !sprites.is_empty() {
                     let f: Vec<f32> = sprites

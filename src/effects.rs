@@ -30,6 +30,8 @@ pub enum Kind {
     Aura,
     /// The Rat King's rat swarm debuff, held while it emits: its glowing ring (`swarm_ring`).
     Swarm,
+    /// The Rat King's nibble debuff, held while it emits: its mark on the face (`nibble_mark`).
+    Nibble,
 }
 
 /// The look a particle system file gets, None for those not drawn.
@@ -41,6 +43,8 @@ pub fn kind(file: &str) -> Option<Kind> {
     }
     Some(if name == "ratking_ratswarm_debuff.vpcf" {
         Kind::Swarm
+    } else if name == "ratking_nibble_debuff.vpcf" {
+        Kind::Nibble
     } else if has("_aura") && !has("aura_buff") {
         Kind::Aura
     } else if has("ground_dark") || has("scorch") {
@@ -88,7 +92,7 @@ fn lifetime(k: Kind) -> f64 {
         Kind::Impact => 0.2,
         Kind::Ring => 0.35,
         Kind::Scorch => 6.0,
-        Kind::Projectile | Kind::Aura | Kind::Swarm => 0.0,
+        Kind::Projectile | Kind::Aura | Kind::Swarm | Kind::Nibble => 0.0,
     }
 }
 
@@ -466,13 +470,57 @@ fn swarm_dust(p0: [f32; 3], stacks: f32, age: f32, seed: u32, out: &mut Vec<Spri
     }
 }
 
+/// The nibble mark's icon (`nibble_mark`), under the particle-textures export.
+pub const MARK_ICON: &str =
+    "materials/particle/abilities/ratking/ratking_nibble_debuff_bite_icon.png";
+
+/// ratking_nibble_debuff_mark.vpcf (a child of the nibble debuff): one particle 10 over control
+/// point 2 (the head), radius 5 scaled in by a curve over the collection age, drawn twice
+/// (spritecard, unlit, alpha blended): a dark disc (glow_large_medium, colour [14 13 13] *
+/// overbright 2, radius * 1.5) and the bite icon (rgb its green, alpha its alpha, colour
+/// [248 73 9] * overbright 3 * (1 + add self 1), radius * 0.8), its roll 3..8 scaled
+/// by a 0.75 s loop -1 -> 1 -> -1; both depth biased 50.
+/// shortcut: the UV distortions and the disc's noise left out.
+fn nibble_mark(head: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
+    const SCALE_IN: &[Key] = &[
+        [0.0, 0.01616, 5.530758, 5.530758],
+        [0.138788, 0.78376, 3.782822, 3.782822],
+        [0.260081, 1.0, 1.151612, 1.151612],
+        [0.326559, 1.0, 0.0, 0.0],
+    ];
+    const SWAY: &[Key] = &[
+        [0.0, -1.0, 5.331498, 5.331498],
+        [0.375129, 1.0, 0.0, 0.0],
+        [0.75, -1.0, -5.33517, -5.33517],
+    ];
+    let r = 5.0 * curve(SCALE_IN, age);
+    // shortcut: 3..8 taken as degrees, as the plates' slight sway shows; the unit is not traced.
+    let roll = ((3.0 + 5.0 * hash(seed ^ 0x5bd1_e995)) * curve(SWAY, age % 0.75)).to_radians();
+    let pos = [head[0], head[1], head[2] + 10.0];
+    let dark = [14.0f32, 13.0, 13.0].map(|c| crate::vmat::srgb_to_linear(c / 255.0) * 2.0);
+    out.push(Sprite {
+        pos,
+        size: r * 1.5,
+        colour: [dark[0], dark[1], dark[2], 10.0],
+        axis: [0.0; 4],
+    });
+    let icon = [248.0f32, 73.0, 9.0].map(|c| crate::vmat::srgb_to_linear(c / 255.0) * 6.0);
+    out.push(Sprite {
+        pos,
+        size: r * 0.8,
+        colour: [icon[0], icon[1], icon[2], 9.0],
+        axis: [roll, 0.0, 0.0, 0.0],
+    });
+}
+
 /// One sprite: centre (inches), size (inches), colour (linear HDR, a = shape: 0 soft disc,
 /// 1 streak along `axis`, 2 ring on the ground, 3 dark ground mark, 4 glowing square card,
 /// 6 an upright rope strip: half length `axis.w`, half width `size`, fading out as its
 /// width on screen goes from `axis.x` to `axis.y` of the screen's height), 7 + 0.9 alpha an
 /// alpha-blended rope strip along `axis.xyz` (rgb premultiplied): half length `axis.w`, half
 /// width `size`, 8 + 0.9 alpha a lit smoke puff facing the camera (rgb premultiplied, times
-/// the light there)), axis (xyz; w: a streak's half
+/// the light there), 9 the nibble icon facing the camera (rolled by `axis.x`, alpha from
+/// `MARK_ICON`), 10 a dark disc facing the camera (glow_large_medium's alpha)), axis (xyz; w: a streak's half
 /// length, a mark's opacity).
 #[derive(Clone, Copy, Debug)]
 pub struct Sprite {
@@ -688,6 +736,14 @@ impl System {
                     let stacks = self.point(doc, ch, 3, t).map_or(1.0, |c| c[0] as f32);
                     swarm_ring(f(p0), stacks, age as f32, out);
                     swarm_dust(f(p0), stacks, age as f32, self.el as u32, out);
+                }
+                Kind::Nibble => {
+                    if stop.is_some_and(|s| t > s) {
+                        continue;
+                    }
+                    if let Some(head) = self.point(doc, ch, 2, t) {
+                        nibble_mark(f(head), age as f32, self.el as u32, out);
+                    }
                 }
                 Kind::Projectile => {
                     if stop.is_some_and(|s| t > s) {
