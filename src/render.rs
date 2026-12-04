@@ -1614,6 +1614,11 @@ fn effect_light_sums(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, ro
 @group(0) @binding(28) var ooze_rough_t: texture_2d<f32>;
 // The nibble mark's icon (effects::MARK_ICON's green and alpha channels).
 @group(0) @binding(29) var mark_t: texture_2d<f32>;
+// The cast spiral's textures (effects::SPIRAL_TEXTURES): beam_jagged_03's luma and alpha,
+// the voronoi's luma, the thin beam's alpha.
+@group(0) @binding(30) var jag_t: texture_2d<f32>;
+@group(0) @binding(31) var vor_t: texture_2d<f32>;
+@group(0) @binding(32) var thin_t: texture_2d<f32>;
 struct Decaled { albedo: vec3<f32>, rough: f32, n: vec3<f32> }
 fn ground_decals(p: vec3<f32>, n0: vec3<f32>, albedo0: vec3<f32>, rough0: f32) -> Decaled {
     var albedo = albedo0;
@@ -2340,6 +2345,9 @@ struct SO {
             fade = saturate((axis.y - rd) / (axis.y - axis.x));
         }
 
+    } else if (c.a > 12.95) {
+        // A cast spiral rope step: half the step in axis.xyz, upright (its width along z).
+        w = p + axis.xyz * q.x + vec3<f32>(0.0, 0.0, q.y * size);
     } else if (c.a > 6.5) {
         // A rope strip along the axis, facing the camera around it, no end caps.
         var side = cross(axis.xyz, e);
@@ -2400,6 +2408,36 @@ fn rope_lookup(x: f32, layers: f32) -> f32 {
 }
 
 @fragment fn fs_sprite(i: SO) -> @location(0) vec4<f32> {
+    if (i.c.a > 12.95) {
+        // The cast spiral's ropes (effects::cast_spiral), U across (0 at the bottom), V along
+        // from axis.w's packing: floor / 10 the V (hundredths), its last digit the voronoi's
+        // blend (ninths), the fraction the alpha reference. Alpha blended, premultiplied.
+        let n = floor(i.dark);
+        let rf = i.dark - n;
+        let bl = (n - floor(n / 10.0) * 10.0) / 9.0;
+        let v0 = floor(n / 10.0) / 100.0;
+        let u = i.q.y * 0.5 + 0.5;
+        let s = i.q.x * 0.5 + 0.5;
+        if (i.c.a > 13.95) {
+            // drifter_tracer_thin_beam's alpha (V over 200 at scale 2: 0.0052 a step).
+            let v = v0 + s * 0.0052083;
+            let a = textureSampleLevel(thin_t, sky_s, vec2<f32>(u, v), 0.0).r * (i.c.a - 14.0) / 0.9;
+            return vec4<f32>(i.c.rgb * a, a);
+        }
+        // beam_jagged_03 (V over 150: 0.0139 a step) times the voronoi's luma (V scale 0.2)
+        // blended in, multiplying rgb and alpha; its rgb through the lookup (black, white at
+        // 0.072 of luma(srgb(rgb * a))); alpha kept above the reference (softness 0).
+        // shortcut: the textures' sRGB-ness not traced (rgb taken as sRGB).
+        let v = v0 + s * 0.0138889;
+        let j = textureSampleLevel(jag_t, sky_s, vec2<f32>(u, v), 0.0).rg;
+        let vo = textureSampleLevel(vor_t, sky_s, vec2<f32>(u, (v - 0.5) / 0.2 + 0.5), 0.0).r;
+        let m = mix(1.0, vo, bl);
+        let a = j.y * m;
+        let lin = pow(j.x * m, 2.2) * a;
+        let g = saturate(pow(lin, 1.0 / 2.2) / 0.072355);
+        let k = select(0.0, a, a > rf) * (i.c.a - 13.0) / 0.9;
+        return vec4<f32>(i.c.rgb * g * k, k);
+    }
     if (i.c.a > 11.95) {
         // A water streak (C_OP_RenderTrails), alpha blended premultiplied (alpha (a - 12) / 0.9,
         // rgb premultiplied): pyroclastic's alpha times noise_voronoi_alpha's (UV scale 3 by
@@ -2504,6 +2542,18 @@ fn rope_lookup(x: f32, layers: f32) -> f32 {
         // traced; 0.4 raw reads 3x too bright), so the 0.7 blend is * 0.405; the
         // noise_flow_warp distortion and the feathering filter term ((1 - alpha) * max *
         // filter, the filter not traced) left out.
+        if (i.dark > 3.5) {
+            // The banner cast's column (effects::cast_column): beam_generic_7 across (its alpha
+            // as smoothstep(1 - |2u - 1|)) times its along gradient, V 1 at the particle (the
+            // bottom): black at 1, white over 0.974..0.429, black at 0 (the top); times the tail's
+            // alpha 0 (straight from the particle). Added.
+            let u = i.q.y * 0.5 + 0.5;
+            let s = i.q.x * 0.5 + 0.5;
+            let v = 1.0 - s;
+            let m = saturate(v / 0.428941) * saturate((1.0 - v) / 0.02584);
+            let b = smoothstep(0.0, 1.0, 1.0 - abs(2.0 * u - 1.0));
+            return vec4<f32>(i.c.rgb * b * m * (1.0 - s), 0.0);
+        }
         let zs = g.clip[2].w / max(textureLoad(scene_depth, vec2<i32>(i.pos.xy), 0), 1e-9);
         let zf = (vec4<f32>(i.w, 1.0) * g.clip).w;
         let behind = distance(g.eye.xyz, i.w) * (zs / max(zf, 1e-3) - 1.0);
@@ -3084,6 +3134,9 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             tex_entry(27, true),
             tex_entry(28, true),
             tex_entry(29, true),
+            tex_entry(30, true),
+            tex_entry(31, true),
+            tex_entry(32, true),
             wgpu::BindGroupLayoutEntry {
                 binding: 23,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3434,6 +3487,36 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         })
         .unwrap_or_else(|_| (1, 1, vec![0, 0]));
     let mark_view = tex2d(mw, mh, wgpu::TextureFormat::Rg8Unorm, &mark);
+    let [jf, vf, tf] = crate::effects::SPIRAL_TEXTURES;
+    let (jw, jh, jag) = ptex(jf)
+        .map(|i| {
+            let i = i.to_rgba8();
+            let la = i.pixels().flat_map(|p| {
+                let l = (p[0] as u32 * 54 + p[1] as u32 * 183 + p[2] as u32 * 19) >> 8;
+                [l as u8, p[3]]
+            });
+            (i.width(), i.height(), la.collect::<Vec<u8>>())
+        })
+        .unwrap_or_else(|_| (1, 1, vec![0, 0]));
+    let jag_view = tex2d(jw, jh, wgpu::TextureFormat::Rg8Unorm, &jag);
+    let vor = grey(vf);
+    let vor_view = tex2d(
+        vor.width(),
+        vor.height(),
+        wgpu::TextureFormat::R8Unorm,
+        vor.as_raw(),
+    );
+    let (tw, th, thin) = ptex(tf)
+        .map(|i| {
+            let i = i.to_rgba8();
+            (
+                i.width(),
+                i.height(),
+                i.pixels().map(|p| p[3]).collect::<Vec<u8>>(),
+            )
+        })
+        .unwrap_or_else(|_| (1, 1, vec![0]));
+    let thin_view = tex2d(tw, th, wgpu::TextureFormat::R8Unorm, &thin);
     let decal_views = crate::effects::DECAL_TEXTURES.map(|f| {
         let img = grey(f);
         d.create_texture_with_data(
@@ -3605,6 +3688,18 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             wgpu::BindGroupEntry {
                 binding: 29,
                 resource: wgpu::BindingResource::TextureView(&mark_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 30,
+                resource: wgpu::BindingResource::TextureView(&jag_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 31,
+                resource: wgpu::BindingResource::TextureView(&vor_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 32,
+                resource: wgpu::BindingResource::TextureView(&thin_view),
             },
         ],
     });

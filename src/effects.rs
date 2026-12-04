@@ -32,6 +32,8 @@ pub enum Kind {
     Swarm,
     /// The Rat King's nibble debuff, held while it emits: its mark on the face (`nibble_mark`).
     Nibble,
+    /// The banner's cast (ratking_standard_bearer_cast.vpcf): its spiral (`cast_spiral`).
+    Cast,
 }
 
 /// The look a particle system file gets, None for those not drawn.
@@ -43,6 +45,8 @@ pub fn kind(file: &str) -> Option<Kind> {
     }
     Some(if name == "ratking_ratswarm_debuff.vpcf" {
         Kind::Swarm
+    } else if name == "ratking_standard_bearer_cast.vpcf" {
+        Kind::Cast
     } else if name == "ratking_nibble_debuff.vpcf" {
         Kind::Nibble
     } else if has("_aura") && !has("aura_buff") {
@@ -92,7 +96,7 @@ fn lifetime(k: Kind) -> f64 {
         Kind::Impact => 0.2,
         Kind::Ring => 0.35,
         Kind::Scorch => 6.0,
-        Kind::Projectile | Kind::Aura | Kind::Swarm | Kind::Nibble => 0.0,
+        Kind::Projectile | Kind::Aura | Kind::Swarm | Kind::Nibble | Kind::Cast => 0.0,
     }
 }
 
@@ -766,6 +770,250 @@ fn explode_dust(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<Spri
     out.append(&mut second);
 }
 
+/// The cast spiral's textures (`cast_spiral`), under the particle-textures export:
+/// beam_jagged_03, noise_voronoi_tiled_alphatest and drifter_tracer_thin_beam.
+pub const SPIRAL_TEXTURES: [&str; 3] = [
+    "materials/particle/beam_jagged_03.png",
+    "materials/particle/noise/noise_voronoi_tiled/noise_voronoi_tiled_alphatest.png",
+    "materials/particle/abilities/drifter/drifter_tracer_thin_beam.png",
+];
+
+/// ratking_standard_bearer_cast.vpcf's own particle: one, 10 under control point 0, living
+/// 1 s, radius 40, its previous position 1 above it (so its trail goes up); alpha a curve over
+/// its life (1 to 0.42, 0.27 at 0.67, 0 at 1), colour a gradient over it ([247 219 191] at
+/// 0.12 -> [193 149 99]). Its first C_OP_RenderTrails: 500 long (min = max), unlit, added,
+/// faded by size 0.4 -> 0.6; beam_generic_7 across, times box_soft replaced by its gradient
+/// turned 90 degrees (along: black, white over 0.43..0.97, black), the tail's alpha 0. Shape 6,
+/// layers 4.
+/// shortcut: the second renderer (noise_ethereal through a distortion, a lookup and two
+/// gradient masks, overbright 8) and the depth bias (-10) left out; which end of the trail is
+/// V 0 not traced (the white end taken at the particle, as the plates show).
+fn cast_column(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
+    const ALPHA: &[Key] = &[
+        [0.0, 1.0, 0.0, 0.0],
+        [0.424825, 1.0, -1.093658, -1.093658],
+        [0.670557, 0.26664, -1.7386, -1.7386],
+        [1.0, 0.0, 0.0, 0.0],
+    ];
+    if age >= 1.0 {
+        return;
+    }
+    let lin = |c: f32| crate::vmat::srgb_to_linear(c / 255.0);
+    let w = ((age - 0.116279) / (1.0 - 0.116279)).clamp(0.0, 1.0);
+    let a = curve(ALPHA, age).clamp(0.0, 1.0);
+    let c =
+        [[247.0f32, 193.0], [219.0, 149.0], [191.0, 99.0]].map(|[x, y]| lin(x + (y - x) * w) * a);
+    out.push(Sprite {
+        pos: [p0[0], p0[1], p0[2] - 10.0 + 250.0],
+        size: 40.0,
+        colour: [c[0], c[1], c[2], 6.0],
+        axis: [0.4, 0.6, 4.0, 250.0],
+    });
+}
+
+/// ratking_standard_bearer_cast_spiral.vpcf (a child of the banner's cast) at collection age
+/// `age`: 150 particles a second for 0.2 s, particle i (of 30) born at i / 150 and living
+/// 0.7 s; on a ring wave of 10 an orbit (particle i at i / 10 of a turn), its radius a curve
+/// over particle number (50 -> 5), thrown out at 150..200, no drag or gravity; lifted by
+/// C_INIT_PositionWarpScalar to 150 times a curve over particle number (0 -> 1); turned about
+/// control point 0's z at a rate over the collection's age (-360 degrees a second, easing to 0
+/// by 1 s). Radius 20 times a curve over particle number (1 -> 0), alpha one over particle
+/// number (0 -> 0.8 -> 0) times one over its life; colour a gradient over its life ([242 235
+/// 225] -> [244 212 175] -> [106 91 83]); field 18 (its texture's V) i * 500 / 60; field 39
+/// (the alpha reference) and 26 (the second rope's alpha) curves over its life. Drawn as two
+/// ropes through its particles, upright (aligned to the particle normal, which
+/// C_OP_SetVectorAttributeToVectorExpression sets to the way out from control point 0): shape
+/// 13, beam_jagged_03 times noise_voronoi_tiled_alphatest's luma blended in over the
+/// collection's age, through its lookup (black, white from 0.072), kept above the alpha
+/// reference, V over 150 world units; and shape 14, drifter_tracer_thin_beam times overbright
+/// 5 times 1 + add self 1, alpha field 26, V over 200 at scale 2 scrolling 0.5 a second.
+/// shortcut: the expression's output field (taken as the normal) and the rope's own spline
+/// (Catmull-Rom, 4 steps a span) not traced; the rope-2 alpha taken as field 26 times the
+/// alpha over particle number; the end cap's alpha2 ramp left out.
+fn cast_spiral(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
+    const RING: &[Key] = &[
+        [0.0, 50.0, -0.627856, -0.627856],
+        [5.791126, 46.364006, -1.055742, -1.055742],
+        [19.286518, 29.638407, -1.70863, -1.70863],
+        [30.0, 5.0, -2.299757, -2.299757],
+    ];
+    const LIFT: &[Key] = &[
+        [0.0, 0.0, 0.027238, 0.027238],
+        [5.932868, 0.1616, 0.027892, 0.027892],
+        [18.54021, 0.51712, 0.034836, 0.034836],
+        [30.0, 1.0, 0.042137, 0.042137],
+    ];
+    const WIDTH: &[Key] = &[
+        [0.0, 1.0, 0.001418, 0.001418],
+        [3.178322, 1.0, 0.0, 0.0],
+        [8.475525, 1.0, 0.0, 0.0],
+        [14.313272, 1.0, -0.014572, -0.014572],
+        [18.87923, 0.8484, -0.059928, -0.059928],
+        [25.067469, 0.35552, -0.07629, -0.07629],
+        [30.0, 0.0, -0.072077, 0.0],
+    ];
+    const ALONG: &[Key] = &[
+        [0.0, 0.0, 0.001134, 0.001134],
+        [4.441566, 0.8, 0.094389, 0.094389],
+        [8.475525, 0.8, 0.0, 0.0],
+        [14.313272, 0.8, -0.011657, -0.011657],
+        [18.87923, 0.67872, -0.047943, -0.047943],
+        [25.067469, 0.284416, -0.061032, -0.061032],
+        [30.0, 0.0, -0.057661, 0.0],
+    ];
+    const RATE: &[Key] = &[
+        [0.0, -360.0, 0.0, 0.0],
+        [0.265683, -360.0, 360.0, 360.0],
+        [1.0, 0.0, 490.25128, 490.25128],
+    ];
+    const ALPHA: &[Key] = &[
+        [0.0, 0.0, 15.878309, 15.878309],
+        [0.062979, 1.0, 1.812755, 1.812755],
+        [0.551647, 1.0, -1.062923, -1.062923],
+        [0.730121, 0.29088, -2.403988, -2.403988],
+        [0.967622, 0.0, -1.077814, -1.077814],
+        [1.0, 0.0, 0.0, 0.0],
+    ];
+    const REF: &[Key] = &[
+        [0.0, 1.0, 0.0, 0.0],
+        [0.022955, 1.0, -0.655098, -0.655098],
+        [0.280752, 0.81608, -1.474771, -1.474771],
+        [0.492831, 0.30704, -1.188114, -1.188114],
+        [0.967622, 0.0, -0.6054, -0.6054],
+        [1.0, 0.0, 0.0, 0.0],
+    ];
+    const ALPHA2: &[Key] = &[
+        [0.0, 0.0, 49.30693, 49.30693],
+        [0.020281, 1.0, 9.861385, 9.861385],
+        [0.101406, 1.0, -2.289759, -2.289759],
+        [0.312329, 0.33128, -1.780034, -1.780034],
+        [0.663193, 0.0, -0.481742, -0.481742],
+        [1.0, 0.0, 0.0, 0.0],
+    ];
+    const BLEND: &[Key] = &[
+        [0.0, 0.0, 0.0, 0.0],
+        [0.501626, 0.25048, 1.0, 1.0],
+        [1.0, 1.0, 1.50393, 1.50393],
+    ];
+    // The turn (radians) the rotation has made from collection time `from` to `age`.
+    let turn = |from: f32| {
+        let (mut a, mut t) = (0.0f32, from);
+        while t < age {
+            let s = (age - t).min(1.0 / 120.0);
+            a += curve(RATE, t + 0.5 * s).to_radians() * s;
+            t += s;
+        }
+        a
+    };
+    let lin = |c: f32| crate::vmat::srgb_to_linear(c / 255.0);
+    let stops = [
+        (0.023256f32, [242.0f32, 235.0, 225.0]),
+        (0.124031, [244.0, 212.0, 175.0]),
+        (0.48062, [106.0, 91.0, 83.0]),
+    ];
+    let gradient = |x: f32| {
+        let k = stops.iter().position(|s| x < s.0).unwrap_or(stops.len());
+        let (a, b) = if k == 0 {
+            (stops[0], stops[0])
+        } else if k == stops.len() {
+            (stops[k - 1], stops[k - 1])
+        } else {
+            (stops[k - 1], stops[k])
+        };
+        let w = if b.0 > a.0 {
+            (x - a.0) / (b.0 - a.0)
+        } else {
+            0.0
+        };
+        [0, 1, 2].map(|c| lin(a.1[c] + (b.1[c] - a.1[c]) * w))
+    };
+    let blend = curve(BLEND, age).clamp(0.0, 1.0);
+    // The live particles in order: position, half width, alpha, alpha reference, alpha2,
+    // colour, field 18.
+    let mut live = Vec::new();
+    for i in 0..30u32 {
+        let born = i as f32 / 150.0;
+        let a = age - born;
+        if !(0.0..0.7).contains(&a) {
+            continue;
+        }
+        let n = i as f32;
+        let x = a / 0.7;
+        let speed = 150.0 + 50.0 * hash(seed ^ i.wrapping_mul(0x9e37_79b9));
+        let r = curve(RING, n) + speed * a;
+        let th = std::f32::consts::TAU * n / 10.0 + turn(born);
+        let pos = [
+            p0[0] + r * th.cos(),
+            p0[1] + r * th.sin(),
+            p0[2] + 150.0 * curve(LIFT, n),
+        ];
+        live.push((
+            pos,
+            20.0 * curve(WIDTH, n),
+            (curve(ALONG, n) * curve(ALPHA, x)).clamp(0.0, 1.0),
+            curve(REF, x).clamp(0.0, 0.99),
+            curve(ALPHA2, x).clamp(0.0, 1.0) * curve(ALONG, n).clamp(0.0, 1.0),
+            gradient(x),
+            n * 500.0 / 60.0,
+        ));
+    }
+    const STEPS: usize = 4;
+    let mut second = Vec::new();
+    for k in 0..live.len().saturating_sub(1) {
+        let (a, b) = (&live[k], &live[k + 1]);
+        let pa = live[k.saturating_sub(1)].0;
+        let pb = live[(k + 2).min(live.len() - 1)].0;
+        // Catmull-Rom through the particles.
+        let at = |t: f32| {
+            let (t2, t3) = (t * t, t * t * t);
+            [0, 1, 2].map(|c| {
+                0.5 * (2.0 * a.0[c]
+                    + (b.0[c] - pa[c]) * t
+                    + (2.0 * pa[c] - 5.0 * a.0[c] + 4.0 * b.0[c] - pb[c]) * t2
+                    + (3.0 * a.0[c] - pa[c] - 3.0 * b.0[c] + pb[c]) * t3)
+            })
+        };
+        for s in 0..STEPS {
+            let (t0, t1) = (s as f32 / STEPS as f32, (s + 1) as f32 / STEPS as f32);
+            let tm = 0.5 * (t0 + t1);
+            let mix = |x: f32, y: f32| x + (y - x) * tm;
+            let (q0, q1) = (at(t0), at(t1));
+            let pos = [0, 1, 2].map(|c| 0.5 * (q0[c] + q1[c]));
+            let half = [0, 1, 2].map(|c| 0.5 * (q1[c] - q0[c]));
+            let width = mix(a.1, b.1);
+            let alpha = mix(a.2, b.2);
+            let reference = mix(a.3, b.3);
+            let colour = [0, 1, 2].map(|c| mix(a.5[c], b.5[c]));
+            let v = a.6 + (b.6 - a.6) * t0;
+            // V at the step's start (hundredths), the voronoi's blend (ninths) and the alpha
+            // reference (the fraction), packed into axis.w.
+            let pack = |v: f32, blend: f32, reference: f32| {
+                (v * 100.0).floor() * 10.0 + (blend * 9.0).round() + reference
+            };
+            out.push(Sprite {
+                pos,
+                size: width,
+                colour: [colour[0], colour[1], colour[2], 13.0 + 0.9 * alpha],
+                axis: [half[0], half[1], half[2], pack(v / 150.0, blend, reference)],
+            });
+            let v2 = (v / 200.0 - 0.5) / 2.0 + 0.5 + 0.5 * age;
+            second.push(Sprite {
+                pos,
+                size: width,
+                colour: [
+                    colour[0] * 10.0,
+                    colour[1] * 10.0,
+                    colour[2] * 10.0,
+                    14.0 + 0.9 * mix(a.4, b.4),
+                ],
+                axis: [half[0], half[1], half[2], pack(v2, 0.0, 0.0)],
+            });
+        }
+    }
+    // Each renderer draws the whole rope in turn.
+    out.append(&mut second);
+}
+
 /// The nibble mark's icon (`nibble_mark`), under the particle-textures export.
 pub const MARK_ICON: &str =
     "materials/particle/abilities/ratking/ratking_nibble_debuff_bite_icon.png";
@@ -838,7 +1086,9 @@ fn nibble_glow(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
 /// alpha-blended rope strip along `axis.xyz` (rgb premultiplied): half length `axis.w`, half
 /// width `size`, 8 + 0.9 alpha a lit smoke puff facing the camera (rgb premultiplied, times
 /// the light there; faded by size on screen from axis.x to axis.y when axis.y is set, its
-/// texture at UV scale axis.w, 0 taken as 1), 12 + 0.9 alpha a water streak along `axis.xyz`
+/// texture at UV scale axis.w, 0 taken as 1), 13 + 0.9 alpha and 14 + 0.9 alpha the cast
+/// spiral's upright rope steps (`cast_spiral`: half the step in axis.xyz, half width `size`,
+/// colour unpremultiplied, axis.w packed), 12 + 0.9 alpha a water streak along `axis.xyz`
 /// (rgb premultiplied, half length the whole part of `axis.w`, half width `size`, its alpha
 /// reference the fraction), 9 the nibble icon facing the camera (rolled by `axis.x`, alpha from
 /// `MARK_ICON`), 10 a dark disc facing the camera (glow_large_medium's alpha), 11 a glow facing
@@ -1261,6 +1511,10 @@ impl System {
                             axis: [0.0, 0.0, 1.0, beam as f32],
                         });
                     }
+                }
+                Kind::Cast => {
+                    cast_column(f(p0), age as f32, out);
+                    cast_spiral(f(p0), age as f32, self.el as u32, out);
                 }
                 Kind::Swarm => {
                     if stop.is_some_and(|s| t > s) {
