@@ -498,6 +498,92 @@ fn swarm_dust(p0: [f32; 3], stacks: f32, age: f32, seed: u32, out: &mut Vec<Spri
     }
 }
 
+/// ratking_standard_bearer_explode_dust.vpcf (a child of the banner's explosion): 64 smoke
+/// puffs at once on a ring of radius 0.05 times control point 1's x (`size`) at random angles,
+/// 10..50 over control point 0, thrown out flat at 0.25..1.5 times `size`; living 1..3 s
+/// (biased low, -0.585); stepped as C_OP_BasicMovement (Verlet, drag 0.1, gravity [0 0 50]);
+/// radius 0.15..0.25 (biased, -0.48) times 0.6 `size` times a curve over its life (0.82 -> 3);
+/// alpha 0.75..1 (biased, -0.63) times one (in by 0.06, out by 1); colour random between
+/// [156 156 156] and [194 183 163]. Drawn twice, lit (self-illum 0.1), alpha blended, faded
+/// by size on screen from 0.2 to 0.5: smoke_soft through its gradient layers (their
+/// alpha-weighted mean 0.435), and at 0.7 the radius smoke_soft at UV scale 2 through its colour
+/// lookup (mean 0.28), times [225 213 199] and 1 + add self 1.
+/// shortcut: the layer chains taken as their means (the lookups' sRGB-ness as for the swarm
+/// dust); the biases as Schlick's (see `swarm_rats`); one random for the colour; the UV
+/// distortions, the sequences' own shapes and the depth feathering (25) left out.
+fn explode_dust(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<Sprite>) {
+    const GROW: &[Key] = &[
+        [0.004988, 0.82416, 6.48, 6.48],
+        [0.236914, 2.32704, 2.70712, 2.70712],
+        [0.784, 2.93304, 0.881892, 0.881892],
+        [1.0, 3.0, 0.31, 0.31],
+    ];
+    const ALPHA: &[Key] = &[
+        [0.0, 0.0, 16.831684, 16.831684],
+        [0.059412, 1.0, 2.516, 2.516],
+        [0.356471, 0.89688, -1.145723, -1.145723],
+        [0.734758, 0.22624, -1.393689, -1.393689],
+        [1.0, 0.0, 0.0, 0.0],
+    ];
+    let dt = 1.0 / 30.0;
+    let lin = |c: f32| crate::vmat::srgb_to_linear(c / 255.0);
+    // Shape 8 multiplies rgb by smoke_soft's mean 0.53 for the swarm dust; these carry their own.
+    let (m1, m2) = (0.435 / 0.53, 0.28 / 0.53 * 2.0);
+    let scale2 = [225.0f32, 213.0, 199.0].map(lin);
+    let mut second = Vec::new();
+    for n in 0..64u32 {
+        let h = |k: u32| hash(seed ^ n.wrapping_mul(0x9e37_79b9) ^ k.wrapping_mul(0x85eb_ca6b));
+        let life = 1.0 + 2.0 * bias(h(1), 0.5 - 0.585 / 2.0);
+        if age >= life {
+            continue;
+        }
+        let x = age / life;
+        let a = h(2) * std::f32::consts::TAU;
+        let dir = [a.cos(), a.sin()];
+        let v = size * (0.25 + 1.25 * h(3));
+        let mut p = [
+            0.05 * size * dir[0],
+            0.05 * size * dir[1],
+            10.0 + 40.0 * h(4),
+        ];
+        let mut m = [dir[0] * v * dt, dir[1] * v * dt, 0.0];
+        let mut left = age;
+        while left > 0.0 {
+            let step = left.min(dt);
+            let k = 0.9f32.powf(30.0 * step) * step / dt;
+            m = [0, 1, 2].map(|i| m[i] * k + if i == 2 { step * step * 50.0 } else { 0.0 });
+            p = [0, 1, 2].map(|i| p[i] + m[i]);
+            left -= step;
+        }
+        let alpha =
+            ((0.75 + 0.25 * bias(h(5), 0.5 - 0.63 / 2.0)) * curve(ALPHA, x)).clamp(0.0, 1.0);
+        let r = (0.15 + 0.1 * bias(h(6), 0.5 - 0.48 / 2.0)) * 0.6 * size * curve(GROW, x);
+        let k = h(7);
+        let tint = [[156.0f32, 194.0], [156.0, 183.0], [156.0, 163.0]]
+            .map(|[lo, hi]| lin(lo + (hi - lo) * k) * alpha);
+        let pos = [p0[0] + p[0], p0[1] + p[1], p0[2] + p[2]];
+        out.push(Sprite {
+            pos,
+            size: r,
+            colour: [tint[0] * m1, tint[1] * m1, tint[2] * m1, 8.0 + 0.9 * alpha],
+            axis: [0.2, 0.5, 0.0, 1.0],
+        });
+        second.push(Sprite {
+            pos,
+            size: r * 0.7,
+            colour: [
+                tint[0] * scale2[0] * m2,
+                tint[1] * scale2[1] * m2,
+                tint[2] * scale2[2] * m2,
+                8.0 + 0.9 * alpha,
+            ],
+            axis: [0.2, 0.5, 0.0, 2.0],
+        });
+    }
+    // Each renderer draws the whole collection in turn.
+    out.append(&mut second);
+}
+
 /// The nibble mark's icon (`nibble_mark`), under the particle-textures export.
 pub const MARK_ICON: &str =
     "materials/particle/abilities/ratking/ratking_nibble_debuff_bite_icon.png";
@@ -569,7 +655,8 @@ fn nibble_glow(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
 /// width on screen goes from `axis.x` to `axis.y` of the screen's height), 7 + 0.9 alpha an
 /// alpha-blended rope strip along `axis.xyz` (rgb premultiplied): half length `axis.w`, half
 /// width `size`, 8 + 0.9 alpha a lit smoke puff facing the camera (rgb premultiplied, times
-/// the light there), 9 the nibble icon facing the camera (rolled by `axis.x`, alpha from
+/// the light there; faded by size on screen from axis.x to axis.y when axis.y is set, its
+/// texture at UV scale axis.w, 0 taken as 1), 9 the nibble icon facing the camera (rolled by `axis.x`, alpha from
 /// `MARK_ICON`), 10 a dark disc facing the camera (glow_large_medium's alpha), 11 a glow facing
 /// the camera (glow04's alpha, alpha blended)), axis (xyz; w: a streak's half
 /// length, a mark's opacity).
@@ -1033,6 +1120,11 @@ impl System {
                     });
                 }
                 Kind::Burst | Kind::Impact => {
+                    if self.file.ends_with("ratking_standard_bearer_explode.vpcf") {
+                        let size = self.point(doc, ch, 1, t).map_or(300.0, |c| c[0] as f32);
+                        explode_dust(f(p0), size, age as f32, self.el as u32, out);
+                        continue;
+                    }
                     let name = self.file.rsplit('/').next().unwrap_or("");
                     // Scrap cards hang in the air about twice as long as the sparks.
                     let life = lifetime(self.kind) * if name.contains("model") { 2.0 } else { 1.0 };

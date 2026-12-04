@@ -2328,6 +2328,11 @@ struct SO {
         let ro = select(0.0, axis.x, c.a > 8.95 && c.a < 9.95);
         let qr = vec2<f32>(q.x * cos(ro) - q.y * sin(ro), q.x * sin(ro) + q.y * cos(ro));
         w = p + (r * qr.x + cross(r, e) * qr.y) * size;
+        if (c.a > 7.95 && c.a < 8.95 && axis.y > 0.0) {
+            // A smoke puff faded by size on screen (m_bEnableFadingAndClamping's r / d).
+            let rd = size / max(distance(g.eye.xyz, p), 1e-3);
+            fade = saturate((axis.y - rd) / (axis.y - axis.x));
+        }
 
     } else if (c.a > 6.5) {
         // A rope strip along the axis, facing the camera around it, no end caps.
@@ -2360,7 +2365,8 @@ struct SO {
         o.pos.z = b.z / b.w * o.pos.w;
     }
     o.q = q;
-    o.c = vec4<f32>(c.rgb * fade, c.a);
+    // A smoke puff's alpha is packed in c.a (8 + 0.9 alpha).
+    o.c = vec4<f32>(c.rgb * fade, select(c.a, 8.0 + (c.a - 8.0) * fade, c.a > 7.95 && c.a < 8.95));
     // The puddle's darkness, or (rope strips) whether the beam's texture layers apply.
     o.dark = select(axis.w, axis.z, c.a > 5.5 && c.a < 6.5);
     o.w = w;
@@ -2413,7 +2419,9 @@ fn rope_lookup(x: f32, rays: bool) -> f32 {
         // alpha-weighted mean over the sequences, 0.53; the UV distortion left out.
         let r = length(i.q);
         if (r > 1.0) { discard; }
-        let k = (i.c.a - 8.0) / 0.9 * 0.65 * exp(-r * r / 0.24);
+        // Its texture at UV scale i.dark (axis.w, 0 taken as 1) spreads the profile out.
+        let sc = select(1.0, i.dark, i.dark > 0.0);
+        let k = (i.c.a - 8.0) / 0.9 * 0.65 * exp(-r * r / (0.24 * sc * sc));
         let nv = normalize(g.eye.xyz - i.w);
         let pr = probe_irr(i.w, nv);
         let light = select(ambient_sh(), pr.rgb, pr.w >= 0.0)
