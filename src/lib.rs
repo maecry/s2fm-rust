@@ -3,6 +3,8 @@
 pub mod actors;
 pub mod bake;
 pub mod dmx;
+#[cfg(feature = "render")]
+pub mod effects;
 pub mod gltf;
 #[cfg(feature = "render")]
 pub mod probes;

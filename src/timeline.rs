@@ -87,39 +87,60 @@ impl Channels {
             Some(Value::Array(_, items)) => items.as_slice(),
             _ => &[],
         };
-        let times: Vec<f64> = list("times")
-            .iter()
-            .filter_map(|v| match v {
-                Value::Time(t) => Some(*t as f64),
-                _ => None,
-            })
-            .collect();
-        let values: Vec<Vec<f64>> = list("values")
-            .iter()
-            .filter_map(|v| match v {
-                Value::Float(f) => Some(vec![*f as f64]),
-                Value::Floats(_, f) => Some(f.iter().map(|&x| x as f64).collect()),
-                _ => None,
-            })
-            .collect();
+        // Read in place: this runs per bone per frame.
+        let (times, values) = (list("times"), list("values"));
+        let time = |i: usize| match times[i] {
+            Value::Time(t) => t as f64,
+            _ => f64::NAN,
+        };
+        let value = |i: usize| match &values[i] {
+            Value::Float(f) => Some(vec![*f as f64]),
+            Value::Floats(_, f) => Some(f.iter().map(|&x| x as f64).collect()),
+            _ => None,
+        };
         if times.is_empty() || times.len() != values.len() {
             return self.operator(doc, ch, t).or_else(own);
         }
         let lt = t * 10000.0 - shift as f64;
-        let i = times.partition_point(|&k| k <= lt);
+        let i = times.partition_point(|k| matches!(k, Value::Time(k) if (*k as f64) <= lt));
         if i == 0 {
-            return Some(values[0].clone());
+            return value(0);
         }
         if i == times.len() {
-            return Some(values[i - 1].clone());
+            return value(i - 1);
         }
-        let w = (lt - times[i - 1]) / (times[i] - times[i - 1]).max(1e-9);
+        let w = (lt - time(i - 1)) / (time(i) - time(i - 1)).max(1e-9);
         let quat = doc.elements[l].ty == "DmeQuaternionLogLayer";
-        Some(mix(&values[i - 1], &values[i], w, quat))
+        Some(mix(&value(i - 1)?, &value(i)?, w, quat))
     }
 }
 
 impl Channels {
+    /// The keys of the bool `attr` of `el` (a particle system's `emitting`): (shot time in
+    /// seconds, value), in time order; empty when no channel with keys drives it.
+    pub fn switches(&self, doc: &Doc, el: usize, attr: &str) -> Vec<(f64, bool)> {
+        let Some(&(ch, shift)) = self.0.get(&(el, attr.to_string())) else {
+            return Vec::new();
+        };
+        let Some(l) = layer(doc, Some(ch)) else {
+            return Vec::new();
+        };
+        let list = |a: &str| match doc.elements[l].get(a) {
+            Some(Value::Array(_, items)) => items.as_slice(),
+            _ => &[],
+        };
+        list("times")
+            .iter()
+            .zip(list("values"))
+            .filter_map(|(t, v)| match (t, v) {
+                (Value::Time(t), Value::Bool(b)) => {
+                    Some(((*t as i64 + shift) as f64 / 10000.0, *b))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// A channel with no keys of its own copies an operator's result: SFM's scaled controls
     /// (a camera's fieldOfView) key a 0..1 `value` that `lerp(value, lo, hi)` maps.
     /// shortcut: only that expression is evaluated; add a parser if other operators show up.

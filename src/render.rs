@@ -31,15 +31,23 @@ struct Material {
     /// base colour, normal, ORM, emissive, world overlay image files.
     /// Windows: layers 1, 3 and 2 (`<vmat>.layerN`) in base, ORM and emissive.
     images: [Option<PathBuf>; 5],
-    /// base colour factor, emissive factor (w = 1: emissive image is a self-illum mask), (metallic, roughness, alpha cutoff, unlit),
+    /// base colour factor, emissive factor (w >= 0: the emissive image is a self-illum mask and w
+    /// its albedo factor; -1: it is the colour), (metallic, roughness, alpha cutoff, unlit),
     /// window (1 = window, layer 2 on uv1, layer 3 on uv1, layer 3 vertex colour strength),
     /// window layer 3 glow (w: layer 2 vertex colour strength),
     /// then for environment_blend/layer, layer 1's albedo: contrast, saturation, brightness
     /// (w = 1: on), colour tint (linear), world overlay (brightness contrast, darkness contrast,
-    /// 1 / tiling, strength).
-    params: [[f32; 4]; 8],
+    /// 1 / tiling, strength), and hero (NPR) lighting: [1 = on, transmissive colour (linear)].
+    params: [[f32; 4]; 9],
     alpha: Alpha,
     two_sided: bool,
+}
+
+impl Material {
+    /// Whether a hero draws this material's outline hull: NPR lit and not blended.
+    fn outline(&self) -> bool {
+        self.params[8][0] > 0.5 && self.alpha != Alpha::Blend
+    }
 }
 
 fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
@@ -75,12 +83,15 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
         params: [
             base,
             {
-                // Self-illum (complex/pbr.vfx) glows the albedo through a mask, which is what the
-                // export gives as the emissive texture; scaled by the vmat's g_flSelfIllumScale1
-                // when the export carries it (extras), as 1 otherwise.
-                let mask = emissive
-                    .as_ref()
-                    .is_some_and(|p| p.to_string_lossy().contains("selfillummask"));
+                // Self-illum (complex/pbr.vfx) glows its tint, toward the albedo by
+                // g_flSelfIllumAlbedoFactor1, through a mask, which is what the export gives as
+                // the emissive texture; scaled by the vmat's g_flSelfIllumScale1 when the export
+                // carries it (extras), as 1 otherwise.
+                let vmat = &m["extras"]["vmat"];
+                let mask = vmat["TextureParams"]["g_tSelfIllumMask"].is_string()
+                    || emissive
+                        .as_ref()
+                        .is_some_and(|p| p.to_string_lossy().contains("selfillummask"));
                 let scale = num(
                     &m["extras"]["vmat"]["FloatParams"]["g_flSelfIllumScale1"],
                     1.0,
@@ -89,7 +100,11 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
                     f(&m["emissiveFactor"], 0, 0.0) * scale,
                     f(&m["emissiveFactor"], 1, 0.0) * scale,
                     f(&m["emissiveFactor"], 2, 0.0) * scale,
-                    if mask { 1.0 } else { 0.0 },
+                    if mask {
+                        num(&vmat["FloatParams"]["g_flSelfIllumAlbedoFactor1"], 1.0)
+                    } else {
+                        -1.0
+                    },
                 ]
             },
             [
@@ -103,10 +118,32 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
             acsb,
             tint,
             ov,
+            npr(&m["extras"]["vmat"]),
         ],
         alpha,
         two_sided: m["doubleSided"].as_bool().unwrap_or(false),
     }
+}
+
+/// Hero lighting of a pbr.vfx vmat with F_USE_NPR_LIGHTING: [1 or 2, transmissive colour (linear)];
+/// zeros for any other material.
+fn npr(vmat: &Json) -> [f32; 4] {
+    if vmat["IntParams"]["F_USE_NPR_LIGHTING"].as_i64() != Some(1) {
+        return [0.0; 4];
+    }
+    // shortcut: a textured transmissive colour (not in the export) counts as mid grey; export
+    // g_tNprTransmissiveColor if those heroes' tops look off.
+    let c = &vmat["VectorParams"]["TextureNprTramsissiveColor1"];
+    let lin = |i: usize| {
+        crate::vmat::srgb_to_linear(c.get(i).and_then(Json::as_f64).unwrap_or(0.5) as f32)
+    };
+    // 2: no specular on fully rough texels (F_NO_SPECULAR_AT_FULL_ROUGHNESS).
+    let on = if vmat["IntParams"]["F_NO_SPECULAR_AT_FULL_ROUGHNESS"].as_i64() == Some(1) {
+        2.0
+    } else {
+        1.0
+    };
+    [on, lin(0), lin(1), lin(2)]
 }
 
 /// Layer 1's albedo controls of an environment_blend/environment_layer vmat (glTF extras):
@@ -517,7 +554,7 @@ fn windows(mats: &mut [Material], dir: &Path) {
         ];
         let k = WINDOW_GLOW;
         m.params[0] = [1.0; 4];
-        m.params[1] = [w.glow2[0] * k, w.glow2[1] * k, w.glow2[2] * k, 0.0];
+        m.params[1] = [w.glow2[0] * k, w.glow2[1] * k, w.glow2[2] * k, -1.0];
         m.params[3] = [1.0, w.flags[0], w.flags[1], w.flags[2]];
         m.params[4] = [w.glow3[0] * k, w.glow3[1] * k, w.glow3[2] * k, w.vcol2];
         m.alpha = Alpha::Opaque;
@@ -710,14 +747,14 @@ struct G {
     sun: vec4<f32>,
     sky: vec4<f32>,
     fog: vec4<f32>,         // rgb, unused
-    fog_range: vec4<f32>,   // start, end (inches)
+    fog_range: vec4<f32>,   // start, end (inches), camera forward xy
     curve0: vec4<f32>,
     curve1: vec4<f32>,
     lm: vec4<f32>,          // atlas uv of the lightmap cut's corner, 1 / its size (0: none)
 };
 struct M {
     base: vec4<f32>, emissive: vec4<f32>, p: vec4<f32>, win: vec4<f32>, glow3: vec4<f32>,
-    acsb: vec4<f32>, tint: vec4<f32>, overlay: vec4<f32>,
+    acsb: vec4<f32>, tint: vec4<f32>, overlay: vec4<f32>, npr: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: G;
 @group(0) @binding(2) var lm_dc: texture_2d<f32>;
@@ -741,6 +778,10 @@ struct VO {
     @location(5) lm: vec2<f32>,
     @location(6) probe: vec3<f32>,
     @location(7) uv1: vec2<f32>,
+    // Skinned models: their actor (its probe cube), -1 otherwise.
+    @location(8) actor: f32,
+    // 1 on a hero's outline hull.
+    @location(9) hull: f32,
 };
 @group(0) @binding(7) var<storage, read> joints: array<mat4x4<f32>>;
 @group(0) @binding(8) var<storage, read> cubes: array<vec4<f32>>;
@@ -749,6 +790,8 @@ fn vertex(p: vec3<f32>, n: vec3<f32>, t: vec4<f32>, uv: vec2<f32>, c: vec4<f32>,
     var o: VO;
     o.pos = vec4<f32>(p, 1.0) * g.clip;
     o.w = p; o.n = n; o.t = t; o.uv = uv; o.c = c; o.lm = lm; o.probe = probe; o.uv1 = uv1;
+    o.actor = -1.0;
+    o.hull = 0.0;
     return o;
 }
 @vertex fn vs(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) t: vec4<f32>,
@@ -762,11 +805,25 @@ fn vertex(p: vec3<f32>, n: vec3<f32>, t: vec4<f32>, uv: vec2<f32>, c: vec4<f32>,
               @location(3) uv: vec2<f32>, @location(4) c: vec4<f32>, @location(5) lm: vec2<f32>,
               @location(6) probe: vec3<f32>, @location(7) uv1: vec2<f32>,
               @location(8) j: vec4<f32>, @location(9) wt: vec4<f32>) -> VO {
+    return skin(p, n, t, uv, c, lm, probe, uv1, j, wt, 0.0);
+}
+// A hero's outline (pbr.vfx S_MODE_OUTLINE): the skinned mesh pushed out along its normals by
+// the NPR outline thickness (npr_dummy.vmat: 0.1 units), drawn from the back.
+// shortcut: every outline mask counts as white (Rat King's three masks aren't exported); export
+// g_tNprOutlineMask if his outline shows where SFM's doesn't.
+@vertex fn vs_hull(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) t: vec4<f32>,
+              @location(3) uv: vec2<f32>, @location(4) c: vec4<f32>, @location(5) lm: vec2<f32>,
+              @location(6) probe: vec3<f32>, @location(7) uv1: vec2<f32>,
+              @location(8) j: vec4<f32>, @location(9) wt: vec4<f32>) -> VO {
+    return skin(p, n, t, uv, c, lm, probe, uv1, j, wt, 0.1);
+}
+fn skin(p: vec3<f32>, n: vec3<f32>, t: vec4<f32>, uv: vec2<f32>, c: vec4<f32>, lm: vec2<f32>,
+        probe: vec3<f32>, uv1: vec2<f32>, j: vec4<f32>, wt: vec4<f32>, push: f32) -> VO {
     let ws = wt / max(wt.x + wt.y + wt.z + wt.w, 1e-6);
     var k = mat4x4<f32>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
     for (var i = 0; i < 4; i++) { k += joints[u32(j[i])] * ws[i]; }
-    let wp = (k * vec4<f32>(p, 1.0)).xyz;
     let wn = normalize((k * vec4<f32>(n, 0.0)).xyz);
+    let wp = (k * vec4<f32>(p, 1.0)).xyz + wn * push;
     let a = u32(probe.x) * 6u;
     var irr = vec3<f32>(-1.0, 0.0, 0.0);
     if (cubes[a].x >= 0.0) {
@@ -774,7 +831,87 @@ fn vertex(p: vec3<f32>, n: vec3<f32>, t: vec4<f32>, uv: vec2<f32>, c: vec4<f32>,
         let q = wn * wn;
         irr = cubes[a + 0u + s.x].rgb * q.x + cubes[a + 1u + s.y].rgb * q.y + cubes[a + 2u + s.z].rgb * q.z;
     }
-    return vertex(wp, wn, vec4<f32>((k * vec4<f32>(t.xyz, 0.0)).xyz, t.w), uv, c, lm, irr, uv1);
+    var o = vertex(wp, wn, vec4<f32>((k * vec4<f32>(t.xyz, 0.0)).xyz, t.w), uv, c, lm, irr, uv1);
+    o.actor = probe.x;
+    o.hull = select(0.0, 1.0, push > 0.0);
+    return o;
+}
+
+// The ambient cube of actor slot `a` (6 faces from a) facing `d`.
+fn cube_at(a: u32, d: vec3<f32>) -> vec3<f32> {
+    let s = select(vec3<u32>(3u), vec3<u32>(0u), d >= vec3<f32>(0.0));
+    let q = d * d;
+    return cubes[a + s.x].rgb * q.x + cubes[a + 1u + s.y].rgb * q.y + cubes[a + 2u + s.z].rgb * q.z;
+}
+fn to_xyy(c: vec3<f32>) -> vec3<f32> {
+    let x = dot(c, vec3<f32>(0.4124, 0.3576, 0.1805));
+    let y = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let z = dot(c, vec3<f32>(0.0193, 0.1192, 0.9505));
+    let s = x + y + z;
+    if (s <= 0.0) { return vec3<f32>(0.0); }
+    return vec3<f32>(x / s, y / s, y);
+}
+// The hue of `c` (the cube average's where `c` is dimmer) at luminance `lum`.
+fn at_luminance(c: vec3<f32>, avg: vec3<f32>, lum: f32) -> vec3<f32> {
+    let s = to_xyy(c);
+    let a = to_xyy(avg);
+    let xy = mix(a.xy, s.xy, saturate(s.z / max(a.z, 1e-9)));
+    if (xy.x == 0.0 || xy.y == 0.0 || lum == 0.0) { return vec3<f32>(0.0); }
+    let bx = lum / xy.y * xy.x;
+    let bz = lum / xy.y * (1.0 - xy.x - xy.y);
+    return vec3<f32>(3.2406 * bx - 1.5372 * lum - 0.4986 * bz,
+                     -0.9689 * bx + 1.8758 * lum + 0.0415 * bz,
+                     0.0557 * bx - 0.2040 * lum + 1.0570 * bz);
+}
+// Deadlock's hero lighting (pbr.vfx F_USE_NPR_LIGHTING, settings of materials/dev/npr_dummy.vmat):
+// the probe cube looked up along a toon-stepped direction, its brightness replaced by fixed
+// exposure targets (1 up, 0.5 sideways, 0.1 down) over the view exposure, plus the up face
+// through the transmissive colour.
+// shortcut: no direct lights, specular or rim light (the game's rim is depth-tested to a thin
+// silhouette edge, 0.5 units out; without that test it floods every grazing face); the primary
+// light leans 0.35 toward the camera from the sun direction (the game sets it in code).
+fn npr_light(albedo: vec3<f32>, metal: f32, rough: f32, n: vec3<f32>, v: vec3<f32>, ao: f32,
+             actor: f32, tcol: vec3<f32>, nospec: bool) -> vec3<f32> {
+    let a = u32(actor) * 6u;
+    let exposure = g.curve1.w;
+    // As client.dll sets g_vNPRPrimaryLightDirection: straight up, leaning 0.35 (the camera
+    // weight) toward the camera, horizontally.
+    let h = normalize(vec3<f32>(-g.fog_range.zw, 1e-8));
+    let l = normalize(mix(vec3<f32>(0.0, 0.0, 1.0), h, 0.35));
+    let s0 = saturate((0.5 + 0.5 * dot(l, n)) * ao * 2.0 - 0.5);
+    // Step sharpness 0.9: a gain curve around 0.5.
+    let f = fract(s0);
+    let k = 1.0 / (1.0 - 0.9);
+    let y = pow(0.5, 1.0 - k) * pow(select(f, 1.0 - f, f > 0.5), k);
+    let t = s0 - f + select(y, 1.0 - y, f > 0.5);
+    let side = normalize(vec3<f32>(v.xy, 0.0) + vec3<f32>(1e-5, 0.0, 0.0));
+    let d = normalize(select(mix(side, vec3<f32>(0.0, 0.0, 1.0), t - 0.5),
+                             mix(vec3<f32>(0.0, 0.0, -1.0), side, t + 0.5), t < 0.5));
+    var avg = vec3<f32>(0.0);
+    for (var i = 0u; i < 6u; i++) { avg += cubes[a + i].rgb; }
+    avg /= 6.0;
+    let lum = dot(vec3<f32>(0.5, 0.5, select(0.1, 1.0, d.z > 0.0)), d * d) / exposure;
+    let bounce = at_luminance(cube_at(a, d), avg, lum)
+        + at_luminance(cubes[a + 2u].rgb, avg, 1.0 / exposure) * tcol * (1.0 - (t + 0.5) * 0.5);
+    // Multi-bounce AO, blended in at the diffuse PBR blend (0.25).
+    let mb = ((albedo * 2.0404 - 0.3324) * ao - (albedo * 4.7951 - 0.6417)) * ao * ao
+        + (albedo * 2.7552 + 0.6903) * ao;
+    // Specular: the game reflects its cubemap scaled to the bounce's brightness; taken here as
+    // the bounce itself through an analytic environment BRDF (Karis), with the shader's specular
+    // occlusion, and none on fully rough texels when the material asks.
+    let f0 = mix(vec3<f32>(0.04), albedo, metal) * saturate(max(albedo.r, max(albedo.g, albedo.b)) * 25.0);
+    let nv = saturate(dot(n, v));
+    let r = rough * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    var gate = saturate((pow(nv + ao, rough * rough) - 1.0) + ao);
+    var keep_metal = 1.0;
+    if (nospec) {
+        keep_metal = saturate((rough - 0.996078) * -255.0 + 1.0);
+        gate *= keep_metal;
+    }
+    let spec = bounce * (f0 * ab.x + ab.y) * gate;
+    return bounce * mix(vec3<f32>(1.0), mb, 0.25) * albedo * (1.0 - metal * keep_metal) + spec;
 }
 
 const PI = 3.14159265;
@@ -827,11 +964,15 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     // glow mask), overlay layer 2's glow mask.
     let win = m.win.x > 0.5;
     let tb = textureSample(t_base, s, i.uv);
-    let base = vec4<f32>(layer_albedo(tb.rgb, i.w, i.n), tb.a) * m.base * i.c;
+    var base = vec4<f32>(layer_albedo(tb.rgb, i.w, i.n), tb.a) * m.base * i.c;
+    // The outline's albedo: npr_dummy.vmat's outline colour (dark and bright alike) over it.
+    if (i.hull > 0.5) { base = vec4<f32>(mix(base.rgb, vec3<f32>(0.039, 0.0039, 0.0039), 0.749), base.a); }
     if (m.p.z >= 0.0 && base.a < m.p.z) { discard; }
     let es = textureSample(t_emit, s, select(i.uv, i.uv1, m.win.y > 0.5));
-    // emissive.w = 1: the emissive image is a self-illum mask over the albedo.
-    let emit = mix(es.rgb, base.rgb * es.r, m.emissive.w) * m.emissive.rgb;
+    // emissive.w >= 0: the emissive image is a self-illum mask, its tint taken toward the albedo
+    // by w.
+    let emit = select(es.rgb, mix(vec3<f32>(1.0), base.rgb, m.emissive.w) * es.r,
+                      m.emissive.w >= 0.0) * m.emissive.rgb;
     if (m.p.w > 0.5) { return vec4<f32>(base.rgb + emit, base.a); }
     let os = textureSample(t_orm, s, select(i.uv, i.uv1, m.win.z > 0.5));
     let orm = select(os, vec4<f32>(1.0, 1.0, 0.0, 1.0), win);
@@ -839,7 +980,7 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     let rough = clamp(orm.g * m.p.y, 0.04, 1.0);
     let metal = clamp(orm.b * m.p.x, 0.0, 1.0);
     var nn = normalize(i.n);
-    if (!front) { nn = -nn; }
+    if (!front && i.hull < 0.5) { nn = -nn; }
     let tt = normalize(i.t.xyz - nn * dot(nn, i.t.xyz));
     let bb = cross(nn, tt) * i.t.w;
     let tn = textureSample(t_nrm, s, i.uv).xyz * 2.0 - 1.0;
@@ -853,7 +994,9 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     let f0 = mix(vec3<f32>(0.04), base.rgb, metal);
     let nl = max(dot(n, l), 0.0);
     var col: vec3<f32>;
-    if (i.lm.x >= 0.0 && g.lm.z > 0.0) {
+    if (m.npr.x > 0.5 && i.actor >= 0.0 && cubes[u32(i.actor) * 6u].x >= 0.0) {
+        col = npr_light(base.rgb, metal, rough, n, v, ao, i.actor, m.npr.yzw, m.npr.x > 1.5);
+    } else if (i.lm.x >= 0.0 && g.lm.z > 0.0) {
         // Source 2 SH2 lightmap (Source2Viewer lighting.slang, luminance mode, zonal term left
         // out): DC irradiance plus an L1 band whose direction is the packed texture. The result
         // already holds the diffuse 1/pi.
@@ -914,6 +1057,61 @@ fn hable(x: vec3<f32>) -> vec3<f32> {
 }
 @group(0) @binding(5) var bloom: texture_2d<f32>;
 @group(0) @binding(6) var bloom_s: sampler;
+// Effects (effects.rs): one quad per sprite. a = shape: 0 a soft disc facing the camera, 1 a
+// streak along axis.xyz (half length axis.w), 2 a ring flat on the ground, 3 a dark mark on the
+// ground (opacity axis.w). Glows add light; the dark mark covers.
+struct SO {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) q: vec2<f32>,
+    @location(1) c: vec4<f32>,
+    @location(2) dark: f32,
+};
+@vertex fn vs_sprite(@builtin(vertex_index) vi: u32, @location(0) p: vec3<f32>,
+                     @location(1) size: f32, @location(2) c: vec4<f32>,
+                     @location(3) axis: vec4<f32>) -> SO {
+    var corners = array<vec2<f32>, 6>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0),
+        vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
+    let q = corners[vi];
+    let e = normalize(g.eye.xyz - p);
+    var w: vec3<f32>;
+    if (c.a < 0.5) {
+        var r = cross(e, vec3<f32>(0.0, 0.0, 1.0));
+        if (length(r) < 1e-4) { r = vec3<f32>(1.0, 0.0, 0.0); }
+        r = normalize(r);
+        w = p + (r * q.x + cross(r, e) * q.y) * size;
+    } else if (c.a < 1.5) {
+        var side = cross(axis.xyz, e);
+        if (length(side) < 1e-4) { side = cross(axis.xyz, vec3<f32>(0.0, 0.0, 1.0)); }
+        w = p + axis.xyz * q.x * (axis.w + size) + normalize(side) * q.y * size;
+    } else {
+        // Lifted off the ground so the depth test keeps it.
+        w = p + vec3<f32>(q * size, 1.5);
+    }
+    var o: SO;
+    o.pos = vec4<f32>(w, 1.0) * g.clip;
+    o.q = q;
+    o.c = vec4<f32>(c.rgb, c.a);
+    o.dark = axis.w;
+    return o;
+}
+@fragment fn fs_sprite(i: SO) -> @location(0) vec4<f32> {
+    let r = length(i.q);
+    if (r > 1.0) { discard; }
+    if (i.c.a > 2.5) {
+        let k = i.dark * smoothstep(1.0, 0.3, r);
+        return vec4<f32>(0.0, 0.0, 0.0, k);
+    }
+    var k: f32;
+    if (i.c.a > 1.5) {
+        k = smoothstep(0.6, 0.9, r) * smoothstep(1.0, 0.92, r);
+    } else if (i.c.a > 0.5) {
+        k = smoothstep(1.0, 0.0, abs(i.q.y)) * smoothstep(1.0, 0.6, abs(i.q.x));
+    } else {
+        k = pow(1.0 - r, 2.0);
+    }
+    return vec4<f32>(i.c.rgb * k, 0.0);
+}
+
 @fragment fn fs_tone(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     // citadel post_process.vfx: (x * ExposureBias (a plain scale, not stops) + bloom * strength)
     // * 2.8, clamped at the white point, then Hable.
@@ -1082,6 +1280,10 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         Ok("irr") => 3.0,
         _ => 0.0,
     };
+    // S2FM_FRAMES=6,990: draw only these frames (for comparing against SFM plates).
+    let only: Option<Vec<usize>> = std::env::var("S2FM_FRAMES")
+        .ok()
+        .map(|v| v.split(',').filter_map(|k| k.trim().parse().ok()).collect());
     let (w, h) = (tm.width.max(16), tm.height.max(16));
     let name = tm
         .map
@@ -1153,7 +1355,11 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
     let map_meshes = meshes.len();
     // Animated models, skinned in the vertex shader: each vertex keeps its actor in the probe
     // slot and its joints offset into one array of every actor's joints.
-    let (actors, notes) = crate::actors::find(doc, assets);
+    let (actors, mut notes) = crate::actors::find(doc, assets);
+    let (systems, skipped) = crate::effects::find(doc);
+    for (file, n) in &skipped {
+        notes.push(format!("{file} x{n} not drawn (no simple look for it)"));
+    }
     let mut joint_count = 0;
     for (a, act) in actors.iter().enumerate() {
         let show =
@@ -1263,9 +1469,9 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         count: None,
     };
     let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
-    let storage = |binding| wgpu::BindGroupLayoutEntry {
+    let storage = |binding, visibility| wgpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::VERTEX,
+        visibility,
         ty: wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Storage { read_only: true },
             has_dynamic_offset: false,
@@ -1285,8 +1491,8 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
-            storage(7),
-            storage(8),
+            storage(7, wgpu::ShaderStages::VERTEX),
+            storage(8, vf),
         ],
     });
     let tone_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1520,8 +1726,8 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
     });
     let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x2, 4 => Float32x4, 5 => Float32x2, 6 => Float32x3, 7 => Float32x2];
     let skin_attrs = wgpu::vertex_attr_array![8 => Float32x4, 9 => Float32x4];
-    // Pipelines by (alpha, two-sided, skinned).
-    let pipeline = |alpha: Alpha, two_sided: bool, skinned: bool| {
+    // Pipelines by (alpha, two-sided, skinned, outline hull).
+    let pipeline = |alpha: Alpha, two_sided: bool, skinned: bool, hull: bool| {
         let rest = wgpu::VertexBufferLayout {
             array_stride: (STRIDE * 4) as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -1537,7 +1743,11 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &module,
-                entry_point: Some(if skinned { "vs_skin" } else { "vs" }),
+                entry_point: Some(match (skinned, hull) {
+                    (_, true) => "vs_hull",
+                    (true, _) => "vs_skin",
+                    _ => "vs",
+                }),
                 compilation_options: Default::default(),
                 buffers: &if skinned {
                     vec![Some(rest), Some(skin)]
@@ -1546,7 +1756,11 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 },
             },
             primitive: wgpu::PrimitiveState {
-                cull_mode: (!two_sided).then_some(wgpu::Face::Back),
+                cull_mode: if hull {
+                    Some(wgpu::Face::Front)
+                } else {
+                    (!two_sided).then_some(wgpu::Face::Back)
+                },
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -1589,10 +1803,74 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         for dr in &mesh.draws {
             let m = &mats[dr.0];
             pipes
-                .entry((m.alpha as u8, m.two_sided, skinned))
-                .or_insert_with(|| pipeline(m.alpha, m.two_sided, skinned));
+                .entry((m.alpha as u8, m.two_sided, skinned, false))
+                .or_insert_with(|| pipeline(m.alpha, m.two_sided, skinned, false));
+            if skinned && m.outline() {
+                pipes
+                    .entry((m.alpha as u8, false, true, true))
+                    .or_insert_with(|| pipeline(m.alpha, false, true, true));
+            }
         }
     }
+    // Effects: instanced quads, glows added, dark marks blended over (premultiplied).
+    const SPRITES: usize = 16384;
+    let sprite_buf = d.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (SPRITES * 48) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let sprite_attrs =
+        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x4, 3 => Float32x4];
+    let sprite_pipe = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: None,
+        layout: Some(&d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&glayout)],
+            immediate_size: 0,
+        })),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs_sprite"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: 48,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &sprite_attrs,
+            })],
+        },
+        primitive: Default::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: MSAA,
+            ..Default::default()
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs_sprite"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: HDR,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent::OVER,
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
     let tone = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: None,
         layout: Some(&d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1814,6 +2092,9 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             .collect();
         let sent = (|| -> Result<(), String> {
             for k in 0..tm.count {
+                if only.as_ref().is_some_and(|o| !o.contains(&k)) {
+                    continue;
+                }
                 let t = tm.start + k as f64 / tm.fps;
                 let cam = timeline::camera(doc, &ch, t)?;
                 let mut g: Vec<f32> = clip_rows(&cam, w as f64 / h as f64).concat();
@@ -1827,7 +2108,13 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 g.push(0.0);
                 g.extend(look.fog);
                 g.push(debug);
-                g.extend([look.fog_range[0], look.fog_range[1], 0.0, 0.0]);
+                let fwd = crate::bake::rotate(cam.orientation, [1.0, 0.0, 0.0]);
+                g.extend([
+                    look.fog_range[0],
+                    look.fog_range[1],
+                    fwd[0] as f32,
+                    fwd[1] as f32,
+                ]);
                 g.extend(look.curve);
                 g.extend(lm_uniform);
                 gpu.queue.write_buffer(&gbuf, 0, bytes(&g));
@@ -1845,6 +2132,18 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                         .copied()
                         .collect();
                     gpu.queue.write_buffer(&cubes_buf, 0, bytes(&c));
+                }
+                let mut sprites = Vec::new();
+                for sys in &systems {
+                    sys.sprites(doc, &ch, t, &mut sprites);
+                }
+                sprites.truncate(SPRITES);
+                if !sprites.is_empty() {
+                    let f: Vec<f32> = sprites
+                        .iter()
+                        .flat_map(|s| [s.pos.as_slice(), &[s.size], &s.colour, &s.axis].concat())
+                        .collect();
+                    gpu.queue.write_buffer(&sprite_buf, 0, bytes(&f));
                 }
 
                 let mut enc = d.create_command_encoder(&Default::default());
@@ -1897,7 +2196,9 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                         let (mat, first, count, _, _) = meshes[mi].draws[di];
                         let m = &mats[mat];
                         let sk = gpu_meshes[mi].2.as_ref();
-                        pass.set_pipeline(&pipes[&(m.alpha as u8, m.two_sided, sk.is_some())]);
+                        pass.set_pipeline(
+                            &pipes[&(m.alpha as u8, m.two_sided, sk.is_some(), false)],
+                        );
                         pass.set_bind_group(1, &binds[mat], &[]);
                         pass.set_vertex_buffer(0, gpu_meshes[mi].0.slice(..));
                         if let Some(sk) = sk {
@@ -1908,6 +2209,15 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                             wgpu::IndexFormat::Uint32,
                         );
                         pass.draw_indexed(first..first + count, 0, 0..1);
+                        if sk.is_some() && m.outline() {
+                            pass.set_pipeline(&pipes[&(m.alpha as u8, false, true, true)]);
+                            pass.draw_indexed(first..first + count, 0, 0..1);
+                        }
+                    }
+                    if !sprites.is_empty() {
+                        pass.set_pipeline(&sprite_pipe);
+                        pass.set_vertex_buffer(0, sprite_buf.slice(..));
+                        pass.draw(0..6, 0..sprites.len() as u32);
                     }
                 }
                 for (pipe, bind, view) in &bloom_passes {
@@ -2014,6 +2324,15 @@ const BAKED: f32 = 1.0;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_shader_validates() {
+        let m = wgpu::naga::front::wgsl::parse_str(&super::SHADER.replace("BLOOM_STRENGTH", "0.5"))
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(super::SHADER)));
+        wgpu::naga::valid::Validator::new(Default::default(), Default::default())
+            .validate(&m)
+            .unwrap();
+    }
+
     #[test]
     fn frustum_keeps_what_is_ahead() {
         let cam = super::Cam {
