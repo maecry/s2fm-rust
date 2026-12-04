@@ -226,6 +226,87 @@ impl Actor {
     }
 }
 
+/// A model posed by a particle system rather than the session: its skin's rest skeleton, one
+/// looping clip, and each joint's bind matrix (as `Actor` keeps them).
+pub struct Rig {
+    pub glb: PathBuf,
+    skeleton: Vec<crate::bake::Joint>,
+    clip: crate::bake::Clip,
+    length: f32,
+    binds: Vec<[f64; 16]>,
+}
+
+impl Rig {
+    pub fn load(glb: &Path, clip: &str) -> Result<Rig, String> {
+        let data = std::fs::read(glb).map_err(|e| format!("{}: {e}", glb.display()))?;
+        let parsed = crate::bake::Glb::parse(&data)?;
+        let skeleton = parsed.skeleton();
+        let clip = parsed.clip(clip)?;
+        let mut g = Gltf::open(glb)?;
+        let ibm = g.json["skins"][0]["inverseBindMatrices"]
+            .as_u64()
+            .ok_or("no skin")? as usize;
+        g.fetch([ibm])?;
+        let (mats, _) = g.read(ibm).ok_or("bad inverse bind matrices")?;
+        let binds = (0..skeleton.len())
+            .map(|k| {
+                let m: [f64; 16] =
+                    std::array::from_fn(|i| mats.get(k * 16 + i).copied().unwrap_or(0.0));
+                mat_mul(&TO_INCHES, &mat_mul(&m, &TO_GLTF))
+            })
+            .collect();
+        Ok(Rig {
+            glb: glb.to_path_buf(),
+            length: clip.length().max(1e-3),
+            skeleton,
+            clip,
+            binds,
+        })
+    }
+
+    pub fn joint_count(&self) -> usize {
+        self.binds.len()
+    }
+
+    /// Appends each joint's matrix for one instance: at `pos` (inches), turned `yaw` (radians)
+    /// about z, scaled by `scale`, its clip at `time` (s, looped); `None` folds it to a point.
+    pub fn pose(&self, inst: Option<([f32; 3], f32, f32, f32)>, out: &mut Vec<f32>) {
+        let Some((pos, yaw, scale, time)) = inst else {
+            out.extend(std::iter::repeat_n(0.0, 16 * self.binds.len()));
+            return;
+        };
+        let (s, c) = (yaw as f64).sin_cos();
+        let k = scale as f64;
+        let place = [
+            c * k,
+            s * k,
+            0.0,
+            0.0, //
+            -s * k,
+            c * k,
+            0.0,
+            0.0, //
+            0.0,
+            0.0,
+            k,
+            0.0, //
+            pos[0] as f64,
+            pos[1] as f64,
+            pos[2] as f64,
+            1.0,
+        ];
+        let world = crate::bake::pose_rigid(
+            &self.skeleton,
+            Some(&self.clip),
+            time.rem_euclid(self.length),
+        );
+        for ((p, q), bind) in world.iter().zip(&self.binds) {
+            let m = mat_mul(&place, &mat_mul(&rigid(p, q), bind));
+            out.extend(m.map(|x| x as f32));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

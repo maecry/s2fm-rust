@@ -16,6 +16,8 @@ use wgpu::util::DeviceExt;
 const STRIDE: usize = 24;
 const MSAA: u32 = 4;
 /// shortcut: textures are capped at this size (plenty for 1080p); raise it for close-ups.
+/// The rat swarm debuff's rats drawn at once (its vpcf keeps up to 32 per system).
+const RATS: usize = 32;
 const MAX_TEX: u32 = 2048;
 const NEAR: f64 = 4.0;
 
@@ -487,7 +489,7 @@ fn layer_glow(file: &Path, vmat: &Json) -> Option<(Option<PathBuf>, [f32; 4])> {
 }
 
 /// One glTF file's triangles in Source inches, and its draws (material, first index, count, centre).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Mesh {
     verts: Vec<f32>,
     indices: Vec<u32>,
@@ -2819,6 +2821,51 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         joint_count += act.joint_count();
         meshes.push(m);
     }
+    // The rat swarm debuff's rats (effects::swarm_rats): RATS copies of the rat, skinned like
+    // the actors after them, each posed every frame from its clip (folded away when unused).
+    let rig = if systems
+        .iter()
+        .any(|s| s.kind == crate::effects::Kind::Swarm)
+    {
+        let glb = assets.join("deadlock-models/models/heroes_wip/ratking/ratking_minion.glb");
+        match crate::actors::Rig::load(&glb, crate::effects::RAT_CLIP) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                notes.push(format!("swarm rats not drawn: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let rat_slots = if rig.is_some() { RATS } else { 0 };
+    if let Some(rig) = &rig {
+        let show = |_: &str, _: [f32; 3], _: [f32; 3]| Some(MAX_TEX as f32);
+        let base = load_file(&rig.glb, &mut mats, &show)?;
+        for slot in 0..RATS {
+            let mut m = base.clone();
+            for v in m.verts.chunks_mut(STRIDE) {
+                v[16..19].copy_from_slice(&[-1.0, -1.0, (actors.len() + slot) as f32]);
+            }
+            for sk in m.skin.chunks_mut(8) {
+                sk[..4].iter_mut().for_each(|j| *j += joint_count as f32);
+            }
+            joint_count += rig.joint_count();
+            meshes.push(m);
+        }
+    }
+    let posed = actors.len() + rat_slots;
+    let rats: Vec<Vec<crate::effects::Rat>> = (0..tm.count)
+        .map(|k| {
+            let t = tm.start + k as f64 / tm.fps;
+            let mut v = Vec::new();
+            if rig.is_some() {
+                systems.iter().for_each(|s| s.rats(doc, &ch, t, &mut v));
+            }
+            v.truncate(RATS);
+            v
+        })
+        .collect();
     // Each image no larger than the most screen its surfaces ever cover (between 256 and
     // MAX_TEX), so far-off materials do not fill GPU memory.
     let mut caps: HashMap<PathBuf, u32> = HashMap::new();
@@ -2851,15 +2898,24 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
     } else {
         None
     };
-    // Each actor's probe light, every frame, a little above its feet.
+    // Each actor's probe light, every frame, a little above its feet (the rats' a little over
+    // their middle).
     let chr = &ch;
     let points: Vec<[f64; 3]> = (0..tm.count)
         .flat_map(|k| {
             let t = tm.start + k as f64 / tm.fps;
-            actors.iter().map(move |a| {
-                let o = a.origin(doc, chr, t);
-                [o[0], o[1], o[2] + 40.0]
-            })
+            let rats = &rats[k];
+            actors
+                .iter()
+                .map(move |a| {
+                    let o = a.origin(doc, chr, t);
+                    [o[0], o[1], o[2] + 40.0]
+                })
+                .chain((0..rat_slots).map(move |s| {
+                    rats.get(s).map_or([0.0; 3], |r| {
+                        [r.0[0] as f64, r.0[1] as f64, r.0[2] as f64 + 5.0]
+                    })
+                }))
         })
         .collect();
     let (cubes, (probe_table, probe_data)) = probe_light(
@@ -3338,7 +3394,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
     let probe_texels = storage_init(bytes(&probe_data));
     let cubes_buf = d.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: 96 * actors.len().max(1) as u64,
+        size: 96 * posed.max(1) as u64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -4422,13 +4478,18 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                     }));
                 }
                 gpu.queue.write_buffer(&gbuf, 0, bytes(&g));
-                if !actors.is_empty() {
+                if posed > 0 {
                     let mut jm = Vec::with_capacity(joint_count * 16);
                     for a in &actors {
                         a.pose(doc, &ch, t, &mut jm);
                     }
+                    if let Some(rig) = &rig {
+                        for s in 0..rat_slots {
+                            rig.pose(rats[k].get(s).copied(), &mut jm);
+                        }
+                    }
                     gpu.queue.write_buffer(&joints_buf, 0, bytes(&jm));
-                    let n = actors.len();
+                    let n = posed;
                     let c: Vec<f32> = cubes[k * n..(k + 1) * n]
                         .iter()
                         .flatten()

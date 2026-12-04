@@ -262,6 +262,14 @@ impl Clip {
 /// Model-space joint positions in Source inches (Z up) at clip time `t`: the rest pose with the
 /// clip's tracks applied (no clip = rest pose), by the same rules as `bake`.
 pub fn pose(skeleton: &[Joint], clip: Option<&Clip>, t: f32) -> Vec<[f64; 3]> {
+    pose_rigid(skeleton, clip, t)
+        .into_iter()
+        .map(|w| w.0)
+        .collect()
+}
+
+/// `pose` with each joint's model-space rotation too (x, y, z, w), as SFM holds its bones.
+pub fn pose_rigid(skeleton: &[Joint], clip: Option<&Clip>, t: f32) -> Vec<([f64; 3], [f64; 4])> {
     let mut local: Vec<([f64; 3], [f64; 4])> = skeleton.iter().map(|j| (j.t, j.r)).collect();
     if let Some(clip) = clip {
         let index: HashMap<&str, usize> = skeleton
@@ -299,7 +307,7 @@ pub fn pose(skeleton: &[Joint], clip: Option<&Clip>, t: f32) -> Vec<[f64; 3]> {
             None => (rotate(C, t), qmul(C, r)),
         });
     }
-    world.into_iter().map(|w| w.0).collect()
+    world
 }
 
 pub(crate) fn qmul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {

@@ -420,7 +420,8 @@ fn swarm_ring(p0: [f32; 3], stacks: f32, age: f32, out: &mut Vec<Sprite>) {
 }
 
 /// ratking_ratswarm_debuff_dust.vpcf: lit smoke (spritecard, alpha blended, diffuse 1 by
-/// default, overbright 2, gain 1 + add self 1.5), 30 a second, each living 0.75..1.7 s, born
+/// default, overbright 2, gain 1 + add self 1.5), 6 times control point 3's x (the stacks) a second (its emit rate's
+/// m_flMultFactor), each living 0.75..1.7 s, born
 /// on a ring of radius 5 -> 10 by control point 3's x (the stacks) half an inch over control
 /// point 0 and thrown out flat at 20..(50 -> 150 by the stacks), then moved as
 /// C_OP_BasicMovement does (particles.dll): Verlet, the last step's move times
@@ -453,11 +454,15 @@ fn swarm_dust(p0: [f32; 3], stacks: f32, age: f32, seed: u32, out: &mut Vec<Spri
     let (r0, vmax) = (5.0 + 5.0 * s, 50.0 + 100.0 * s);
     // cross(r, z) = (r.y, -r.x, 0), times the force -500.
     let twist = 500.0 * curve(STRENGTH, 1.0);
-    let first = ((age - 1.7) * 30.0).ceil().max(0.0) as u32;
-    let last = (age * 30.0).floor().max(0.0) as u32;
+    let rate = 6.0 * stacks;
+    if rate <= 0.0 {
+        return;
+    }
+    let first = ((age - 1.7) * rate).ceil().max(0.0) as u32;
+    let last = (age * rate).floor().max(0.0) as u32;
     for n in first..=last {
         let h = |k: u32| hash(seed ^ n.wrapping_mul(0x9e37_79b9) ^ k.wrapping_mul(0x85eb_ca6b));
-        let t = age - n as f32 / 30.0;
+        let t = age - n as f32 / rate;
         let life = 0.75 + 0.95 * h(1);
         if !(0.0..life).contains(&t) {
             continue;
@@ -562,7 +567,125 @@ fn hash(mut x: u32) -> f32 {
     x as f32 / u32::MAX as f32
 }
 
+/// Schlick's bias of `x` in 0..1 toward 0 (b < 0.5) or 1 (b > 0.5).
+fn bias(x: f32, b: f32) -> f32 {
+    x / ((1.0 / b - 2.0) * (1.0 - x) + 1.0)
+}
+
+/// One rat of the swarm debuff (`System::rats`): position (inches), yaw (radians), model
+/// scale and run-clip time (s).
+pub type Rat = ([f32; 3], f32, f32, f32);
+
+/// The run clip the swarm's rats play (ratking_minion's first sequence).
+pub const RAT_CLIP: &str = "rat_pack_run_01";
+
+/// ratking_ratswarm_debuff_models.vpcf, as particles.dll moves its particles: control point
+/// 3's x (the stacks) a second (its emit rate maps that x times m_flMultFactor 1), each living 1.5..2 s; born 10..(20 -> 40 by the stacks,
+/// from 1 to 5) out from control point 0 in its plane, 20..50 up, thrown out at 50..100 and up
+/// at 50..200 (C_INIT_InitialVelocityNoise's z); then stepped as C_OP_BasicMovement (Verlet,
+/// drag 0.1, gravity -900), turned about control point 0's z at 200 degrees a second
+/// (C_OP_MovementRotateParticleAroundAxis), kept within control point 1's x of it
+/// (C_OP_ConstrainDistance) and no lower than 5 over it (C_OP_PlanarConstraint); faced along
+/// its move plus 180 (C_OP_OrientTo2dDirection); scale 1..2 biased low (PF_BIAS_TYPE_STANDARD,
+/// -0.55) times a curve over its life (in by 0.11, out from 0.88); its clip from frame 2 at 30
+/// a second.
+/// shortcut: stepped at 30 a second with control point 0 held still; the turn moves the
+/// rat and its previous position alike, so it adds no momentum (not traced); the
+/// velocity noise taken as uniform; the bias as Schlick's x / ((1 / b - 2)(1 - x) + 1) with
+/// b = 0.5 + parameter / 2 (not traced); tint and skins left out.
+fn swarm_rats(p0: [f32; 3], stacks: f32, reach: f32, age: f32, seed: u32, out: &mut Vec<Rat>) {
+    const SCALE: &[Key] = &[
+        [0.0, 0.0, 0.0, 0.0],
+        [0.112222, 1.0, 0.0, 0.0],
+        [0.876749, 1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+    ];
+    let rate = stacks;
+    if rate <= 0.0 {
+        return;
+    }
+    let rmax = 20.0 + 20.0 * ((stacks - 1.0) / 4.0).clamp(0.0, 1.0);
+    let first = ((age - 2.0) * rate).ceil().max(0.0) as u32;
+    let last = (age * rate).floor().max(0.0) as u32;
+    let dt = 1.0 / 30.0f32;
+    let (sr, cr) = (200.0f32.to_radians() * dt).sin_cos();
+    for n in first..=last {
+        let h = |k: u32| hash(seed ^ n.wrapping_mul(0x9e37_79b9) ^ k.wrapping_mul(0x85eb_ca6b));
+        let t = age - n as f32 / rate;
+        let life = 1.5 + 0.5 * h(1);
+        if !(0.0..life).contains(&t) {
+            continue;
+        }
+        let a = h(2) * std::f32::consts::TAU;
+        let dir = [a.cos(), a.sin()];
+        let r = 10.0 + (rmax - 10.0) * h(3);
+        let v = 50.0 + 50.0 * h(4);
+        let up = 50.0 + 150.0 * h(5);
+        let mut p = [dir[0] * r, dir[1] * r, 20.0 + 30.0 * h(6)];
+        let mut m = [dir[0] * v * dt, dir[1] * v * dt, up * dt];
+        let mut left = t;
+        let mut facing = m;
+        while left > 0.0 {
+            let step = left.min(dt);
+            let k = 0.9f32.powf(30.0 * step) * step / dt;
+            m = [m[0] * k, m[1] * k, m[2] * k - 900.0 * step * step];
+            let before = p;
+            p = [p[0] + m[0], p[1] + m[1], p[2] + m[2]];
+            let f = step / dt;
+            let (s, c) = (sr * f, 1.0 - (1.0 - cr) * f);
+            let turn = |q: [f32; 3]| [q[0] * c - q[1] * s, q[0] * s + q[1] * c, q[2]];
+            p = turn(p);
+            let d = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+            if d > reach && d > 0.0 {
+                p = p.map(|x| x * reach / d);
+            }
+            p[2] = p[2].max(5.0);
+            // Its own move next step: from where the turn took its last position.
+            let prev = turn(before);
+            m = [0, 1, 2].map(|i| p[i] - prev[i]);
+            let seen = [p[0] - before[0], p[1] - before[1], 0.0];
+            if seen[0].hypot(seen[1]) > 1e-3 {
+                facing = seen;
+            }
+            left -= step;
+        }
+        out.push((
+            [p0[0] + p[0], p0[1] + p[1], p0[2] + p[2]],
+            facing[1].atan2(facing[0]) + std::f32::consts::PI,
+            (1.0 + bias(h(7), 0.5 - 0.55 / 2.0)) * curve(SCALE, t / life),
+            t + 2.0 / 30.0,
+        ));
+    }
+}
+
 impl System {
+    /// The rats of a rat swarm debuff at `t` (`swarm_rats`), while it emits.
+    pub fn rats(&self, doc: &Doc, ch: &Channels, t: f64, out: &mut Vec<Rat>) {
+        if self.kind != Kind::Swarm {
+            return;
+        }
+        let keys = ch.switches(doc, self.el, "emitting");
+        for (start, stop) in spans(&keys) {
+            if t <= start || stop.is_some_and(|s| t > s) {
+                continue;
+            }
+            let Some(p0) = self.point(doc, ch, 0, t) else {
+                continue;
+            };
+            let stacks = self.point(doc, ch, 3, t).map_or(1.0, |c| c[0] as f32);
+            let reach = self.point(doc, ch, 1, t).map_or(40.0, |c| c[0] as f32);
+            let p0 = p0.map(|x| x as f32);
+            swarm_rats(
+                p0,
+                stacks,
+                reach,
+                (t - start) as f32,
+                self.el as u32 ^ 0x2545_f491,
+                out,
+            );
+        }
+    }
+
     fn point(&self, doc: &Doc, ch: &Channels, i: usize, t: f64) -> Option<[f64; 3]> {
         let tr = *self.points.get(i)?;
         let p = ch.value(doc, tr, "position", t)?;
