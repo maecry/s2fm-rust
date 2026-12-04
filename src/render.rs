@@ -74,13 +74,14 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
     let layered = layer_albedo(file, &m["extras"]["vmat"]);
     let (layer, overlay) = layered.unzip();
     let [acsb, tint, ov] = layer.unwrap_or([[0.0; 4]; 3]);
+    let (glow_mask, glow) = layer_glow(file, &m["extras"]["vmat"]).unzip();
     Material {
         name: m["name"].as_str().unwrap_or_default().to_string(),
         images: [
             g.image(file, &pbr["baseColorTexture"]),
             g.image(file, &m["normalTexture"]),
             g.image(file, &pbr["metallicRoughnessTexture"]),
-            emissive.clone(),
+            glow_mask.unwrap_or(emissive.clone()),
             overlay.flatten(),
         ],
         params: [
@@ -117,7 +118,7 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
                 if unlit { 1.0 } else { 0.0 },
             ],
             [0.0; 4],
-            [0.0; 4],
+            glow.unwrap_or([0.0; 4]),
             acsb,
             tint,
             ov,
@@ -247,6 +248,29 @@ fn layer_albedo(file: &Path, vmat: &Json) -> Option<([[f32; 4]; 3], Option<PathB
         None => [0.0; 4],
     };
     Some(([[con, sat, bri, 1.0], tint, ov], overlay))
+}
+
+/// environment_layer's self-illum (decompiled): g_tPacked1's red channel (TextureSelfIllum1,
+/// which the export drops; decompiled at its game path under the map folder) times
+/// g_fLayerSelfIllumScale1, tinted by g_vLayerSelfIllumTint1: the mask image and [tint (linear),
+/// scale]. None without a scale.
+fn layer_glow(file: &Path, vmat: &Json) -> Option<(Option<PathBuf>, [f32; 4])> {
+    if vmat["ShaderName"].as_str()? != "environment_layer.vfx" {
+        return None;
+    }
+    let scale = vmat["FloatParams"]["g_fLayerSelfIllumScale1"].as_f64()? as f32;
+    let t = &vmat["VectorParams"]["g_vLayerSelfIllumTint1"];
+    let tint: [f32; 3] = std::array::from_fn(|i| {
+        crate::vmat::srgb_to_linear(t.get(i).and_then(Json::as_f64).unwrap_or(1.0) as f32)
+    });
+    let mask = vmat["TextureParams"]["g_tPacked1"].as_str().map(|t| {
+        let dir = file.parent().unwrap_or(Path::new("."));
+        dir.join(Path::new(t).with_extension("png"))
+    });
+    Some((
+        mask.filter(|p| p.exists()),
+        [tint[0], tint[1], tint[2], scale],
+    ))
 }
 
 /// One glTF file's triangles in Source inches, and its draws (material, first index, count, centre).
@@ -507,7 +531,9 @@ impl Paint {
     fn of(vmat: &Json) -> Paint {
         let int = |k: &str| vmat["IntParams"][k].as_i64().unwrap_or(0) != 0;
         match vmat["ShaderName"].as_str().unwrap_or("") {
-            "environment_blend.vfx" | "environment_layer.vfx" => Paint::Blend,
+            "environment_blend.vfx"
+            | "environment_layer.vfx"
+            | "environment_parallax_layered.vfx" => Paint::Blend,
             "environment_simple.vfx" => Paint::Simple,
             "pbr.vfx" if int("F_PAINT_VERTEX_COLORS") || int("F_VERTEX_COLOR") => Paint::Pbr,
             "pbr.vfx" => Paint::None,
@@ -693,10 +719,6 @@ fn probe_light(
         .collect())
 }
 
-/// Window light per unit of vmat emissive level. shortcut: calibrated by eye against SFM frames
-/// of dl_midtown (gain 6 matched, 3 was too dark); derive it from the shader if another map is off.
-const WINDOW_GLOW: f32 = 6.0;
-
 /// Gives the materials whose vmats were decompiled anywhere under the map folder `dir` what the
 /// glTF export leaves out: windows their layers, decals their glow; see vmat.rs.
 fn windows(mats: &mut [Material], dir: &Path) {
@@ -723,11 +745,11 @@ fn windows(mats: &mut [Material], dir: &Path) {
             Some(p.with_extension("layer2")),
             Some(p.with_extension("layer4")),
         ];
-        let k = WINDOW_GLOW;
-        m.params[0] = [1.0; 4];
-        m.params[1] = [w.glow2[0] * k, w.glow2[1] * k, w.glow2[2] * k, -1.0];
+        m.params[1] = w.glow2;
         m.params[3] = [1.0, w.flags[0], w.flags[1], w.flags[2]];
-        m.params[4] = [w.glow3[0] * k, w.glow3[1] * k, w.glow3[2] * k, w.vcol2];
+        m.params[4] = w.glow3;
+        m.params[6] = w.parallax;
+        m.params[9][3] = w.vcol2;
         m.alpha = Alpha::Opaque;
     }
 }
@@ -1366,6 +1388,18 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     // the shade (layer 2, alpha = its coverage), ORM the interior (layer 3, linear, alpha = its
     // glow mask), overlay layer 2's glow mask.
     let win = m.win.x > 0.5;
+    // Their parallax (environment_parallax_layered): layers 2 and 3 slide by the view in the
+    // surface's tangent frame, clamped per axis to their view limit (tint.zw), times their
+    // offset (tint.xy) over the view's cosine.
+    let pn = normalize(i.n);
+    let pv = normalize(g.eye.xyz - i.w);
+    let pb = cross(pn, i.t.xyz) * select(-1.0, 1.0, i.t.w > 0.0);
+    let pt = vec2<f32>(dot(pv, i.t.xyz), dot(pv, pb));
+    let pc = 1.0 / dot(pv, pn);
+    let uv2 = select(i.uv, i.uv1, m.win.y > 0.5)
+        - select(vec2<f32>(0.0), clamp(pt, -m.tint.zz, m.tint.zz) * m.tint.x * pc, win);
+    let uv3 = select(i.uv, i.uv1, m.win.z > 0.5)
+        - select(vec2<f32>(0.0), clamp(pt, -m.tint.ww, m.tint.ww) * m.tint.y * pc, win);
     let tb = textureSample(t_base, s, i.uv);
     var base = vec4<f32>(layer_albedo(tb.rgb, i.w, i.n), tb.a) * m.base * i.c;
     // The outline's albedo: npr_dummy.vmat's outline colour (dark and bright alike) over it.
@@ -1377,13 +1411,24 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     let simple = m.rim.z > 0.5;
     if (simple) { base.a = 1.0; }
     if (m.p.z >= 0.0 && base.a < m.p.z) { discard; }
-    let es = textureSample(t_emit, s, select(i.uv, i.uv1, m.win.y > 0.5));
+    let es = textureSample(t_emit, s, uv2);
     // emissive.w >= 0: the emissive image is a self-illum mask, its tint taken toward the albedo
     // by w.
     let emit = select(es.rgb, mix(vec3<f32>(1.0), base.rgb, m.emissive.w) * es.r,
                       m.emissive.w >= 0.0) * m.emissive.rgb;
+    // environment_layer's self-illum (glow3.w = scale, outside windows): s = mask (red, read
+    // linear) * scale; the G-buffer albedo becomes base * (0.1 + s * tint) / (0.1 + s), which
+    // deferred lighting also emits * min(s, 10).
+    var lemit = vec3<f32>(0.0);
+    if (!win && m.glow3.w > 0.0) {
+        let r = es.r;
+        let sv = select(1.055 * pow(r, 1.0 / 2.4) - 0.055, r * 12.92, r <= 0.0031308) * m.glow3.w;
+        base = vec4<f32>(base.rgb * (0.1 + sv * m.glow3.rgb) / (0.1 + sv), base.a);
+        lemit = base.rgb * min(sv, 10.0);
+    }
     if (m.p.w > 0.5) { return vec4<f32>(base.rgb + emit, base.a); }
-    let os = textureSample(t_orm, s, select(i.uv, i.uv1, m.win.z > 0.5));
+    let os = textureSample(t_orm, s, uv3);
+    let g2 = textureSample(t_overlay, s, uv2).r;
     let orm = select(os, vec4<f32>(1.0, 1.0, 0.0, 1.0), win);
     let ao = orm.r;
     // environment_blend's layer contrast/brightness: saturate((x - 0.5 + b) * c + 0.5).
@@ -1397,9 +1442,23 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     let n = normalize(tt * tn.x + bb * tn.y + nn * tn.z);
     let v = normalize(g.eye.xyz - i.w);
     let l = -normalize(g.sun_dir.xyz);
-    // Windows are lit as their mixed albedo, mix(mix(layer 3, layer 2, mask 2), layer 1, mask 1),
-    // and glow on top (environment_parallax_layered.vfx).
-    let wa = mix(mix(os.rgb, es.rgb, es.a), base.rgb, tb.a);
+    // Windows (environment_parallax_layered.vfx): layers 2 and 3 take the vertex colour (with the
+    // draw's tint, as layer 1 does) by their strength (rim.w, win.w); the albedo is mix(mix(layer 3, layer 2, mask 2), layer 1, mask 1),
+    // tinted by each layer's emissive tint (emissive, glow3: 2^level * tint; w the level) where
+    // that layer glows, and deferred lighting emits it * min(E, 10).
+    let m1 = tb.a;
+    let m2 = es.a;
+    let vc = m.base.rgb * i.c.rgb;
+    let c2 = mix(es.rgb, es.rgb * vc, m.rim.w);
+    let c3 = mix(os.rgb, os.rgb * vc, m.win.w);
+    let lum = vec3<f32>(0.2125, 0.7154, 0.0721);
+    let e2 = m.emissive.w * g2 * (1.0 - m1) * dot(m.emissive.rgb, lum);
+    let e3 = m.glow3.w * os.a * (1.0 - m2) * dot(m.glow3.rgb, lum);
+    let k12 = (1.0 - m1) * (1.0 - m2);
+    var wa = mix(mix(c3, c2, m2), base.rgb, m1);
+    wa = mix(wa, m.emissive.rgb * wa, (1.0 - k12) * saturate(e2));
+    wa = mix(wa, m.glow3.rgb * wa, k12 * saturate(e3));
+    let wglow = wa * min(mix((1.0 - m1) * e2, e3, k12), 10.0);
     let diffuse = select(base.rgb, wa, win) * (1.0 - metal);
     let f0 = mix(vec3<f32>(0.04), base.rgb, metal) * saturate(max(base.r, max(base.g, base.b)) * 25.0);
     let nl = max(dot(n, l), 0.0);
@@ -1461,15 +1520,10 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         col = (diffuse + f0 * (1.0 - rough) * 0.5) * amb * ao;
     }
     if (win) {
-        let g2 = textureSample(t_overlay, s, select(i.uv, i.uv1, m.win.y > 0.5)).r;
-        let e3 = os.rgb * os.a * m.glow3.rgb * mix(vec3<f32>(1.0), i.c.rgb, m.win.w);
-        var wc = mix(e3, emit * g2 * mix(vec3<f32>(1.0), i.c.rgb, m.glow3.w), es.a);
-        // Brightest window light, hue kept (SFM's lit windows never clip to white).
-        wc *= min(1.0, 1.0 / max(max(wc.r, wc.g), max(wc.b, 1e-4)));
-        col += wc * (1.0 - tb.a);
+        col += wglow;
     } else {
         // environment_simple's self-illum: G-buffer saturate(z * 0.1), lit as albedo * it * 10.
-        col += emit + select(vec3<f32>(0.0), base.rgb * saturate(i.c.a * 0.1) * 10.0, simple);
+        col += emit + lemit + select(vec3<f32>(0.0), base.rgb * saturate(i.c.a * 0.1) * 10.0, simple);
     }
     if (g.vig.w > 1.5 && g.vig.w < 2.5) {
         // S2FM_DEBUG=light: emitted light only, windows red, other emissives green.

@@ -4,8 +4,8 @@
 //! Mask1 is set). The light seen through a window is in layers 2 and 3: a shade or curtain
 //! (Color2, covered by Mask2, glowing by SelfIllumMask2) in front of an interior (Color3,
 //! glowing by Layer3SelfIllumMask).
-//! shortcut: the parallax offsets, layer 1's own normals and reflections are left out; add
-//! parallax if windows look flat in close shots.
+//! shortcut: layer 2's normals, the reflection occlusion and the secondary-UV tangent frame are
+//! left out (layer 1's normals and frame serve); add them if close windows read wrong.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -41,14 +41,17 @@ pub fn index(dir: &Path) -> HashMap<String, PathBuf> {
     out
 }
 
-/// A window material's shading: (layer 2 strength rgb, layer 3 strength rgb,
-/// [layer 2 on uv1, layer 3 on uv1, layer 3 vertex colour strength]).
+/// A window material's shading, as environment_parallax_layered compiles it: each glowing
+/// layer's tint (2^level * linear tint) and level, [layer 2 on uv1, layer 3 on uv1, layer 3
+/// vertex colour strength], layer 2's vertex colour strength, and the parallax: [layer 2 offset,
+/// layer 3 offset (UV units: the vmat's / 1024), layer 2 view limit, layer 3 view limit].
 pub struct Window {
-    pub glow2: [f32; 3],
-    pub glow3: [f32; 3],
+    pub glow2: [f32; 4],
+    pub glow3: [f32; 4],
     pub flags: [f32; 3],
     /// Layer 2 vertex colour strength (per-window light on/off in merged meshes).
     pub vcol2: f32,
+    pub parallax: [f32; 4],
 }
 
 fn floats(v: Option<&String>) -> Vec<f32> {
@@ -68,8 +71,12 @@ pub fn window(kv: &HashMap<String, String>) -> Option<Window> {
     let f = |k: &str, d: f32| floats(kv.get(k)).first().copied().unwrap_or(d);
     let glow = |n: u32| {
         let t = floats(kv.get(&format!("g_vEmissiveTint{n}")));
-        let level = f(&format!("g_flEmissiveLevel{n}"), 1.0);
-        std::array::from_fn(|i| t.get(i).copied().unwrap_or(1.0) * level)
+        let level = f(&format!("g_flEmissiveLevel{n}"), 0.0);
+        let k = level.exp2();
+        std::array::from_fn(|i| match i {
+            3 => level,
+            _ => k * srgb_to_linear(t.get(i).copied().unwrap_or(1.0)),
+        })
     };
     Some(Window {
         glow2: glow(2),
@@ -77,9 +84,15 @@ pub fn window(kv: &HashMap<String, String>) -> Option<Window> {
         flags: [
             f("g_bLayer2UseSecondaryUV", 0.0),
             f("g_bLayer3UseSecondaryUV", 0.0),
-            f("g_fVertexColorStrength3", 0.0),
+            f("g_fVertexColorStrength3", 1.0),
         ],
-        vcol2: f("g_fVertexColorStrength2", 0.0),
+        vcol2: f("g_fVertexColorStrength2", 1.0),
+        parallax: [
+            f("g_flLayer2Offset", 0.0) / 1024.0,
+            f("g_flLayer3Offset", 0.0) / 1024.0,
+            f("g_flParallaxViewAngleLimit2", 0.5),
+            f("g_flParallaxViewAngleLimit3", 0.5),
+        ],
     })
 }
 
@@ -131,14 +144,16 @@ fn tex(kv: &HashMap<String, String>, key: &str, root: &Path) -> Option<image::Rg
     image::open(root.join(v)).ok().map(|i| i.to_rgba8())
 }
 
-/// Contrast, saturation, brightness (g_vAlbedoContrastSaturationBrightness), on sRGB bytes.
-fn acsb(c: [u8; 4], k: &[f32]) -> [f32; 3] {
+/// Contrast, saturation, brightness (g_vAlbedoContrastSaturationBrightness) as the shader's
+/// g_mAlbedoColorCorrect applies them to the linear sample (MatrixColorCorrect2): contrast about
+/// the texture's average colour `avg`, saturation about the luminance, then brightness.
+fn acsb(c: [f32; 3], avg: [f32; 3], k: &[f32]) -> [f32; 3] {
     let (con, sat, bri) = (
         k.first().copied().unwrap_or(1.0),
         k.get(1).copied().unwrap_or(1.0),
         k.get(2).copied().unwrap_or(1.0),
     );
-    let c = [c[0], c[1], c[2]].map(|x| ((x as f32 / 255.0 - 0.5) * con + 0.5).max(0.0));
+    let c: [f32; 3] = std::array::from_fn(|i| ((c[i] - avg[i]) * con + avg[i]).max(0.0));
     let luma = c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
     c.map(|x| ((luma + (x - luma) * sat) * bri).clamp(0.0, 1.0))
 }
@@ -163,7 +178,7 @@ pub fn layer(vmat: &Path, n: u32) -> Option<image::RgbaImage> {
     let (glow, cover) = match n {
         1 => (
             None,
-            tex(&kv, "TextureMask1", root).unwrap_or_else(|| one(0)),
+            tex(&kv, "TextureMask1", root).unwrap_or_else(|| one(255)),
         ),
         2 => (
             None,
@@ -172,12 +187,12 @@ pub fn layer(vmat: &Path, n: u32) -> Option<image::RgbaImage> {
         3 => (tex(&kv, "TextureLayer3SelfIllumMask", root), one(255)),
         _ => (None, one(255)),
     };
+    // Unset inputs take the shader's defaults: colours white, Mask1 and Mask2 1, glow masks 0.
     let color = match n {
-        4 => tex(&kv, "TextureSelfIllumMask2", root),
-        _ => tex(&kv, &format!("TextureColor{n}"), root),
-    }
-    .unwrap_or_else(|| one(255));
-    let glow = glow.unwrap_or_else(|| one(255));
+        4 => tex(&kv, "TextureSelfIllumMask2", root).unwrap_or_else(|| one(0)),
+        _ => tex(&kv, &format!("TextureColor{n}"), root).unwrap_or_else(|| one(255)),
+    };
+    let glow = glow.unwrap_or_else(|| one(0));
     let k = match n {
         4 => vec![],
         _ => floats(kv.get(&format!("g_vAlbedoContrastSaturationBrightness{n}"))),
@@ -187,9 +202,15 @@ pub fn layer(vmat: &Path, n: u32) -> Option<image::RgbaImage> {
         .fold((1, 1), |(w, h), i| (w.max(i.width()), h.max(i.height())));
     let at =
         |i: &image::RgbaImage, x: u32, y: u32| *i.get_pixel(x * i.width() / w, y * i.height() / h);
+    let lin = |p: image::Rgba<u8>| [0, 1, 2].map(|i| srgb_to_linear(p[i] as f32 / 255.0));
+    let px = color.width() as f32 * color.height() as f32;
+    let avg = color.pixels().fold([0.0; 3], |a, p| {
+        let c = lin(*p);
+        [0, 1, 2].map(|i| a[i] + c[i] / px)
+    });
     Some(image::RgbaImage::from_fn(w, h, |x, y| {
-        let c = acsb(at(&color, x, y).0, &k);
-        let c = c.map(|v| if n == 3 { srgb_to_linear(v) } else { v });
+        let c = acsb(lin(at(&color, x, y)), avg, &k);
+        let c = c.map(|v| if n == 3 { v } else { linear_to_srgb(v) });
         let px = c.map(|v| (v * 255.0).round() as u8);
         let a = if n == 3 {
             at(&glow, x, y)[0]
@@ -198,6 +219,14 @@ pub fn layer(vmat: &Path, n: u32) -> Option<image::RgbaImage> {
         };
         image::Rgba([px[0], px[1], px[2], a])
     }))
+}
+
+fn linear_to_srgb(v: f32) -> f32 {
+    if v <= 0.0031308 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 pub fn srgb_to_linear(v: f32) -> f32 {
@@ -240,9 +269,17 @@ mod tests {
     #[test]
     fn reads_window_glow() {
         let w = super::window(&super::parse(VMAT)).unwrap();
-        assert_eq!(w.glow2, [0.5, 0.25, 0.125]);
-        assert_eq!(w.glow3, [1.0; 3]);
-        assert_eq!(w.flags, [1.0, 0.0, 0.0]);
+        // 2^0.5 * linear tint, then the level; layer 3 has no level: 2^0 * white, 0.
+        let k = 0.5f32.exp2();
+        let want = [
+            k,
+            k * super::srgb_to_linear(0.5),
+            k * super::srgb_to_linear(0.25),
+            0.5,
+        ];
+        assert!(w.glow2.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6));
+        assert_eq!(w.glow3, [1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(w.flags, [1.0, 0.0, 1.0]);
         assert!(super::window(&super::parse("\"shader\" \"complex.vfx\"")).is_none());
     }
 
