@@ -2385,10 +2385,11 @@ struct SO {
         // premultiplied; alpha (a - 8) / 0.9).
         // Lit as its VS does, facing the camera: the light probes (the view's ambient SH where
         // none cover) plus the effects' lights.
-        // shortcut: no env map or specular terms, the smoke texture a soft disc.
+        // shortcut: no env map or specular terms; smoke_soft as its six sequences' mean alpha
+        // by radius (0.65 at the centre, 0.23 at half, 0.02 at 0.8), its other layers left out.
         let r = length(i.q);
         if (r > 1.0) { discard; }
-        let k = (i.c.a - 8.0) / 0.9 * pow(1.0 - r * r, 2.0);
+        let k = (i.c.a - 8.0) / 0.9 * 0.65 * exp(-r * r / 0.24);
         let nv = normalize(g.eye.xyz - i.w);
         let pr = probe_irr(i.w, nv);
         let light = select(ambient_sh(), pr.rgb, pr.w >= 0.0)

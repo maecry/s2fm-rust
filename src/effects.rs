@@ -351,10 +351,11 @@ impl Rope {
 /// ratking_ratswarm_debuff.vpcf's ring, its two C_OP_RenderRopes (spritecard, alpha blended,
 /// unlit: diffuse 0, self-illum 1): a black one (colour scale 0) under one in the system's
 /// colour [118 90 61] times overbright 2 times (1 + add self 1): 40 particles 6 above control point 0 on a C_INIT_RingWave of 30 per
-/// orbit, radius 20 -> 45 as control point 3's x (the stacks) goes 0 -> 5, rope radius that x
+/// orbit, radius 40 (a PF_TYPE_LITERAL: its remap by control point 3 unused), rope radius
+/// control point 3's x (the stacks)
 /// through a curve (C_OP_SetFloat), alpha a curve over particle number times one over the
 /// collection age.
-/// shortcut: the dust, rat models and UV distortion left out, the
+/// shortcut: rat models and UV distortion left out, the
 /// voronoi texture taken as its mean; the ring starts on +x (its control point 5 orientation
 /// not read); eight straight strips a span.
 fn swarm_ring(p0: [f32; 3], stacks: f32, age: f32, out: &mut Vec<Sprite>) {
@@ -377,7 +378,7 @@ fn swarm_ring(p0: [f32; 3], stacks: f32, age: f32, out: &mut Vec<Sprite>) {
         [0.787175, 1.0, 0.0, 0.0],
         [1.0, 1.0, -0.071344, -0.071344],
     ];
-    let r = 20.0 + 25.0 * (stacks / 5.0).clamp(0.0, 1.0);
+    let r = 40.0;
     let w = curve(WIDTH, stacks);
     // Overbright 2 times the voronoi texture through its colour lookup, 0.315 on average
     // (linear).
@@ -417,13 +418,15 @@ fn swarm_ring(p0: [f32; 3], stacks: f32, age: f32, out: &mut Vec<Sprite>) {
 /// ratking_ratswarm_debuff_dust.vpcf: lit smoke (spritecard, alpha blended, diffuse 1 by
 /// default, overbright 2, gain 1 + add self 1.5), 30 a second, each living 0.75..1.7 s, born
 /// on a ring of radius 5 -> 10 by control point 3's x (the stacks) half an inch over control
-/// point 0 and thrown out at 20..(50 -> 150 by the stacks), rising under gravity 10; radius
-/// 20..25 times the renderer's 2 times a curve over its life (0.5 -> 1), alpha 0.75..0.85
-/// times one, colour random between [141 127 110] and [81 73 61] fading to [60 60 60].
-/// shortcut: thrown straight out, so the cloud spreads ~3x wider than the plates': its ring
-/// wave's yaw 90, C_OP_TwistAroundAxis (force -500 by a curve over age) and
-/// C_OP_AttractToControlPoint (no force amount in the vpcf; its class default not traced in
-/// particles.dll) are not drawn; smoke_soft as a soft disc; lit in render.rs.
+/// point 0 and thrown out flat at 20..(50 -> 150 by the stacks), then moved as
+/// C_OP_BasicMovement does (particles.dll): Verlet, the last step's move times
+/// (1 - drag 0.15)^(30 dt) plus dt^2 times gravity [0 0 10] and C_OP_TwistAroundAxis's force,
+/// cross(normalize(p - cp0), z) * -500 * its op strength (literal 1 through its curve);
+/// C_OP_AttractToControlPoint sets no force, whose class default is 0. Radius 20..25 times the
+/// renderer's 2 times a curve over its life (0.5 -> 1), alpha 0.75..0.85 times one, colour
+/// random between [141 127 110] and [81 73 61] fading to [60 60 60].
+/// shortcut: stepped at 30 a second with control point 0 held still (its C_OP_PositionLock
+/// not drawn); smoke_soft by its mean alpha profile; lit in render.rs.
 fn swarm_dust(p0: [f32; 3], stacks: f32, age: f32, seed: u32, out: &mut Vec<Sprite>) {
     const ALPHA: &[Key] = &[
         [0.0, 0.0, 0.0, 0.0],
@@ -437,8 +440,15 @@ fn swarm_dust(p0: [f32; 3], stacks: f32, age: f32, seed: u32, out: &mut Vec<Spri
         [0.717789, 1.0, 0.217596, 0.217596],
         [1.0, 1.0, 0.0, 0.0],
     ];
+    const STRENGTH: &[Key] = &[
+        [0.0, 1.0, 0.0, 0.0],
+        [0.760416, 1.0, -0.36264, -0.36264],
+        [2.0, 0.27472, -0.585099, -0.585099],
+    ];
     let s = (stacks / 5.0).clamp(0.0, 1.0);
     let (r0, vmax) = (5.0 + 5.0 * s, 50.0 + 100.0 * s);
+    // cross(r, z) = (r.y, -r.x, 0), times the force -500.
+    let twist = 500.0 * curve(STRENGTH, 1.0);
     let first = ((age - 1.7) * 30.0).ceil().max(0.0) as u32;
     let last = (age * 30.0).floor().max(0.0) as u32;
     for n in first..=last {
@@ -450,7 +460,20 @@ fn swarm_dust(p0: [f32; 3], stacks: f32, age: f32, seed: u32, out: &mut Vec<Spri
         }
         let x = t / life;
         let a = h(2) * std::f32::consts::TAU;
-        let d = r0 + (20.0 + (vmax - 20.0) * h(3)) * t;
+        let v = 20.0 + (vmax - 20.0) * h(3);
+        let (dir, dt) = ([a.cos(), a.sin()], 1.0 / 30.0);
+        let mut p = [r0 * dir[0], r0 * dir[1], 0.5];
+        let mut m = [dir[0] * v * dt, dir[1] * v * dt, 0.0];
+        let mut left = t;
+        while left > 0.0 {
+            let step = left.min(dt);
+            let k = 0.85f32.powf(30.0 * step) * step / dt;
+            let l = p[0].hypot(p[1]).max(1e-4);
+            let f = [-twist * p[1] / l, twist * p[0] / l, 10.0];
+            m = [0, 1, 2].map(|i| m[i] * k + step * step * f[i]);
+            p = [0, 1, 2].map(|i| p[i] + m[i]);
+            left -= step;
+        }
         let alpha = ((0.75 + 0.1 * h(5)) * curve(ALPHA, x)).clamp(0.0, 1.0);
         let k = h(6);
         let c = [[141.0f32, 81.0], [127.0, 73.0], [110.0, 61.0]].map(|[hi, lo]| {
@@ -458,11 +481,7 @@ fn swarm_dust(p0: [f32; 3], stacks: f32, age: f32, seed: u32, out: &mut Vec<Spri
             crate::vmat::srgb_to_linear((c + (60.0 - c) * x) / 255.0) * 2.0 * 2.5 * alpha
         });
         out.push(Sprite {
-            pos: [
-                p0[0] + d * a.cos(),
-                p0[1] + d * a.sin(),
-                p0[2] + 0.5 + 5.0 * t * t,
-            ],
+            pos: [p0[0] + p[0], p0[1] + p[1], p0[2] + p[2]],
             size: (20.0 + 5.0 * h(4)) * 2.0 * curve(GROW, x),
             colour: [c[0], c[1], c[2], 8.0 + 0.9 * alpha],
             axis: [0.0; 4],
