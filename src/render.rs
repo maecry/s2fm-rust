@@ -2756,6 +2756,7 @@ const BAKED: f32 = 1.0;
 
 #[cfg(test)]
 mod tests {
+    use super::{PACKED, STRIDE, bc3, is_bc, pack};
     #[test]
     fn the_shader_validates() {
         let m = wgpu::naga::front::wgsl::parse_str(&super::SHADER.replace("BLOOM_STRENGTH", "0.5"))
