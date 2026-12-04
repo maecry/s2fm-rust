@@ -13,7 +13,7 @@ use wgpu::util::DeviceExt;
 
 /// Vertex: Source-inch position, normal, tangent (xyz, w = bitangent sign), uv, colour,
 /// lightmap uv (-1 when the primitive has none), probe irradiance (r = -1: none), secondary uv.
-const STRIDE: usize = 23;
+const STRIDE: usize = 24;
 const MSAA: u32 = 4;
 /// shortcut: textures are capped at this size (plenty for 1080p); raise it for close-ups.
 const MAX_TEX: u32 = 2048;
@@ -28,9 +28,10 @@ enum Alpha {
 
 struct Material {
     name: String,
-    /// base colour, normal, ORM, emissive, world overlay image files.
+    /// base colour, normal, ORM, emissive, world overlay image files, then environment_blend's
+    /// layer 2 and 3 colours (alpha: their tint masks) and reveal masks.
     /// Windows: layers 1, 3 and 2 (`<vmat>.layerN`) in base, ORM and emissive.
-    images: [Option<PathBuf>; 5],
+    images: [Option<PathBuf>; 9],
     /// base colour factor, emissive factor (w >= 0: the emissive image is a self-illum mask and w
     /// its albedo factor; -1: it is the colour), (metallic, roughness, alpha cutoff, unlit),
     /// window (1 = window, layer 2 on uv1, layer 3 on uv1, layer 3 vertex colour strength),
@@ -40,8 +41,8 @@ struct Material {
     /// 1 / tiling, strength), hero (NPR) lighting: [1 = on, transmissive colour (linear)], and its
     /// rim mask [x], and environment_blend/layer's layer 1 roughness and metalness contrast and
     /// brightness (1, 0: as the texture), then the base image's average colour (linear; set when
-    /// the images are decoded), the pivot of layer 1's contrast.
-    params: [[f32; 4]; 12],
+    /// the images are decoded), the pivot of layer 1's contrast; then `Layers::rows`.
+    params: [[f32; 4]; 28],
     alpha: Alpha,
     two_sided: bool,
 }
@@ -75,73 +76,81 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
     let (layer, overlay) = layered.unzip();
     let [acsb, tint, ov] = layer.unwrap_or([[0.0; 4]; 3]);
     let (glow_mask, glow) = layer_glow(file, &m["extras"]["vmat"]).unzip();
+    let ls = layers(file, &m["extras"]["vmat"]);
+    let mut params = [[0.0; 4]; 28];
+    params[12..].copy_from_slice(&ls.rows);
+    params[..12].copy_from_slice(&[
+        base,
+        {
+            // Self-illum (complex/pbr.vfx) glows its tint, toward the albedo by
+            // g_flSelfIllumAlbedoFactor1, through a mask, which is what the export gives as
+            // the emissive texture; scaled by the vmat's g_flSelfIllumScale1 when the export
+            // carries it (extras), as 1 otherwise.
+            let vmat = &m["extras"]["vmat"];
+            let mask = vmat["TextureParams"]["g_tSelfIllumMask"].is_string()
+                || emissive
+                    .as_ref()
+                    .is_some_and(|p| p.to_string_lossy().contains("selfillummask"));
+            let scale = num(
+                &m["extras"]["vmat"]["FloatParams"]["g_flSelfIllumScale1"],
+                1.0,
+            );
+            [
+                f(&m["emissiveFactor"], 0, 0.0) * scale,
+                f(&m["emissiveFactor"], 1, 0.0) * scale,
+                f(&m["emissiveFactor"], 2, 0.0) * scale,
+                if mask {
+                    num(&vmat["FloatParams"]["g_flSelfIllumAlbedoFactor1"], 1.0)
+                } else {
+                    -1.0
+                },
+            ]
+        },
+        [
+            num(&pbr["metallicFactor"], 1.0),
+            num(&pbr["roughnessFactor"], 1.0),
+            num(&m["alphaCutoff"], 0.5),
+            if unlit { 1.0 } else { 0.0 },
+        ],
+        [0.0; 4],
+        glow.unwrap_or([0.0; 4]),
+        acsb,
+        tint,
+        ov,
+        npr(&m["extras"]["vmat"]),
+        [
+            rim_mask(&m["extras"]["vmat"]),
+            0.0,
+            if Paint::of(&m["extras"]["vmat"]) == Paint::Simple {
+                1.0
+            } else {
+                0.0
+            },
+            0.0,
+        ],
+        {
+            let v = &m["extras"]["vmat"]["VectorParams"];
+            let cb = |k: &str| [f(&v[k], 0, 1.0), f(&v[k], 1, 0.0)];
+            let [rc, rb] = cb("g_vLayerRoughnessContrastBrightness1");
+            let [mc, mb] = cb("g_vLayerMetalnessContrastBrightness1");
+            [rc, rb, mc, mb]
+        },
+        [0.5, 0.5, 0.5, 0.0],
+    ]);
     Material {
         name: m["name"].as_str().unwrap_or_default().to_string(),
         images: [
-            g.image(file, &pbr["baseColorTexture"]),
+            ls.base.or(g.image(file, &pbr["baseColorTexture"])),
             g.image(file, &m["normalTexture"]),
             g.image(file, &pbr["metallicRoughnessTexture"]),
             glow_mask.unwrap_or(emissive.clone()),
             overlay.flatten(),
+            ls.upper[0][0].clone(),
+            ls.upper[0][1].clone(),
+            ls.upper[1][0].clone(),
+            ls.upper[1][1].clone(),
         ],
-        params: [
-            base,
-            {
-                // Self-illum (complex/pbr.vfx) glows its tint, toward the albedo by
-                // g_flSelfIllumAlbedoFactor1, through a mask, which is what the export gives as
-                // the emissive texture; scaled by the vmat's g_flSelfIllumScale1 when the export
-                // carries it (extras), as 1 otherwise.
-                let vmat = &m["extras"]["vmat"];
-                let mask = vmat["TextureParams"]["g_tSelfIllumMask"].is_string()
-                    || emissive
-                        .as_ref()
-                        .is_some_and(|p| p.to_string_lossy().contains("selfillummask"));
-                let scale = num(
-                    &m["extras"]["vmat"]["FloatParams"]["g_flSelfIllumScale1"],
-                    1.0,
-                );
-                [
-                    f(&m["emissiveFactor"], 0, 0.0) * scale,
-                    f(&m["emissiveFactor"], 1, 0.0) * scale,
-                    f(&m["emissiveFactor"], 2, 0.0) * scale,
-                    if mask {
-                        num(&vmat["FloatParams"]["g_flSelfIllumAlbedoFactor1"], 1.0)
-                    } else {
-                        -1.0
-                    },
-                ]
-            },
-            [
-                num(&pbr["metallicFactor"], 1.0),
-                num(&pbr["roughnessFactor"], 1.0),
-                num(&m["alphaCutoff"], 0.5),
-                if unlit { 1.0 } else { 0.0 },
-            ],
-            [0.0; 4],
-            glow.unwrap_or([0.0; 4]),
-            acsb,
-            tint,
-            ov,
-            npr(&m["extras"]["vmat"]),
-            [
-                rim_mask(&m["extras"]["vmat"]),
-                0.0,
-                if Paint::of(&m["extras"]["vmat"]) == Paint::Simple {
-                    1.0
-                } else {
-                    0.0
-                },
-                0.0,
-            ],
-            {
-                let v = &m["extras"]["vmat"]["VectorParams"];
-                let cb = |k: &str| [f(&v[k], 0, 1.0), f(&v[k], 1, 0.0)];
-                let [rc, rb] = cb("g_vLayerRoughnessContrastBrightness1");
-                let [mc, mb] = cb("g_vLayerMetalnessContrastBrightness1");
-                [rc, rb, mc, mb]
-            },
-            [0.5, 0.5, 0.5, 0.0],
-        ],
+        params,
         alpha,
         two_sided: m["doubleSided"].as_bool().unwrap_or(false),
     }
@@ -203,7 +212,9 @@ fn beside(file: &Path, game_path: &str) -> Option<PathBuf> {
 
 /// Layer 1's albedo controls of an environment_blend/environment_layer/pbr vmat (glTF extras):
 /// [contrast, saturation, brightness, 1 + mask flags (1: the colour tint is masked, 2: the
-/// vertex colour is, 4: by the image's red rather than tint.w)], [tint (linear), constant
+/// vertex colour is, 4: by the overlay image's red rather than tint.w, 8: by the base image's
+/// alpha, 16: the world overlay is, 32: inverted, 64: the vertex alpha is environment_blend's
+/// layer 2 weight)], [tint (linear), constant
 /// mask], [world overlay brightness contrast, darkness contrast, 1 / tiling, strength], and the
 /// image for the overlay slot: the world overlay, or pbr's tint mask. None for other shaders.
 fn layer_albedo(file: &Path, vmat: &Json) -> Option<([[f32; 4]; 3], Option<PathBuf>)> {
@@ -240,15 +251,27 @@ fn layer_albedo(file: &Path, vmat: &Json) -> Option<([[f32; 4]; 3], Option<PathB
         })
         .flatten()
         .and_then(|t| beside(file, t));
+    // environment_blend/layer: the decompiled colour texture's alpha (see `layers`).
+    let alpha_mask = shader != "pbr.vfx"
+        && textures["g_tColor1"]
+            .as_str()
+            .and_then(|t| beside(file, t))
+            .is_some();
     // The mask flags default on (Default(1) in all three shaders; compiled vmats keep only what
-    // was set).
+    // was set); the world overlay goes through the mask unless g_nWorldOverlayTintMask1 is 0
+    // (2: inverted).
+    let overlay_mask = int("g_nWorldOverlayTintMask1", 1);
     let flags = [
         int("g_bMaskColorTint1", 1) != 0,
-        shader == "pbr.vfx" && int("g_bMaskVertexColorTint1", 1) != 0,
+        (shader == "pbr.vfx" || alpha_mask) && int("g_bMaskVertexColorTint1", 1) != 0,
         mask_image.is_some(),
+        alpha_mask,
+        overlay_mask != 0,
+        overlay_mask == 2,
+        shader == "environment_blend.vfx",
     ]
     .iter()
-    .zip([1.0, 2.0, 4.0])
+    .zip([1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0])
     .map(|(&on, bit)| if on { bit } else { 0.0 })
     .sum::<f32>();
     let t = vec("g_vColorTint1", [1.0; 4]);
@@ -276,6 +299,140 @@ fn layer_albedo(file: &Path, vmat: &Json) -> Option<([[f32; 4]; 3], Option<PathB
         [[con, sat, bri, 1.0 + flags], tint, ov],
         overlay.or(mask_image),
     ))
+}
+
+/// What environment_blend/layer read beyond the glTF export (decompiled beside it): layer 1's
+/// colour with its tint mask in alpha, and environment_blend's upper layers' (2, and 3 with
+/// F_LAYER_COUNT 1) colour (tint mask in alpha) and reveal mask; then the material rows 12-27:
+/// layer 1's [tint mask contrast, brightness, vertex colour strength] and UV transform, then per
+/// upper layer `UPPER` rows: [contrast, saturation, brightness, 1: on], [tint (linear), flags
+/// (1: the colour tint masked, 2: the vertex colour, 4: the world overlay, 8: inverted)],
+/// reveal [offset, softness, invert, on uv1], its average colour (set when decoded), its and
+/// its reveal's UV transforms, [tint mask contrast, brightness, vertex colour strength, world
+/// overlay strength].
+/// shortcut: the upper layers' normals, roughness, metalness and self-illum, and their border
+/// effects (g_bBorderEffectsN), are left out; add them if blended walls read wrong up close.
+struct Layers {
+    base: Option<PathBuf>,
+    /// Layers 2 and 3: colour, reveal mask.
+    upper: [[Option<PathBuf>; 2]; 2],
+    rows: [[f32; 4]; 2 + 2 * UPPER],
+}
+
+const UPPER: usize = 7;
+
+fn layers(file: &Path, vmat: &Json) -> Layers {
+    // A UV transform (g_vScaleRotationTranslation: scale, degrees, offset) as the shader's
+    // Expression packs it: [s sin r, s cos r, offset / s].
+    let uvt = |k: &str| {
+        let v = &vmat["VectorParams"][k];
+        let x = |i: usize, d: f64| v.get(i).and_then(Json::as_f64).unwrap_or(d) as f32;
+        let sc = x(0, 1.0);
+        let (sn, cs) = x(1, 0.0).to_radians().sin_cos();
+        [sc * sn, sc * cs, x(2, 0.0) / sc, x(3, 0.0) / sc]
+    };
+    let off = [
+        [0.0; 4],
+        [0.0; 4],
+        [0.0; 4],
+        [0.5, 0.5, 0.5, 0.0],
+        uvt(""),
+        uvt(""),
+        [1.0, 0.0, 1.0, 1.0],
+    ];
+    let mut rows = [[0.0; 4]; 2 + 2 * UPPER];
+    rows[0] = [1.0, 0.0, 1.0, 0.0];
+    rows[1] = uvt("");
+    rows[2..2 + UPPER].copy_from_slice(&off);
+    rows[2 + UPPER..].copy_from_slice(&off);
+    let mut l = Layers {
+        base: None,
+        upper: Default::default(),
+        rows,
+    };
+    let shader = vmat["ShaderName"].as_str().unwrap_or("");
+    let num = |k: &str, d: f64| vmat["FloatParams"][k].as_f64().unwrap_or(d) as f32;
+    let int = |k: &str, d: i64| vmat["IntParams"][k].as_i64().unwrap_or(d);
+    let vec = |k: &str, d: [f32; 4]| -> [f32; 4] {
+        std::array::from_fn(|i| {
+            vmat["VectorParams"][k]
+                .get(i)
+                .and_then(Json::as_f64)
+                .map_or(d[i], |x| x as f32)
+        })
+    };
+    if shader == "pbr.vfx" {
+        l.rows[0][2] = num("g_fVertexColorStrength1", 1.0);
+    }
+    if !matches!(shader, "environment_blend.vfx" | "environment_layer.vfx") {
+        return l;
+    }
+    let tex = |k: &str| {
+        vmat["TextureParams"][k]
+            .as_str()
+            .and_then(|t| beside(file, t))
+    };
+    // Layer n's [tint mask contrast, brightness, vertex colour strength (0 without
+    // g_bModelTint), world overlay strength].
+    let misc = |n: u32| {
+        let cb = vec(
+            &format!("g_vLayerTintMaskContrastBrightness{n}"),
+            [1.0, 0.0, 0.0, 0.0],
+        );
+        let model = if int(&format!("g_bModelTint{n}"), 1) != 0 {
+            num(&format!("g_fVertexColorStrength{n}"), 1.0)
+        } else {
+            0.0
+        };
+        [
+            cb[0],
+            cb[1],
+            model,
+            num(&format!("g_flWorldOverlayStrength{n}"), 1.0),
+        ]
+    };
+    l.base = tex("g_tColor1");
+    l.rows[0] = misc(1);
+    l.rows[1] = uvt("g_vScaleRotationTranslation1");
+    if shader != "environment_blend.vfx" {
+        return l;
+    }
+    let count = if int("F_LAYER_COUNT", 0) == 1 { 3 } else { 2 };
+    for n in 2..=count {
+        let colour = tex(&format!("g_tColor{n}"));
+        if colour.is_none() {
+            continue;
+        }
+        let k = |name: &str| format!("{name}{n}");
+        let [con, sat, bri, _] = vec(&k("g_vAlbedoContrastSaturationBrightness"), [1.0; 4]);
+        let t = vec(&k("g_vColorTint"), [1.0; 4]);
+        let lin = crate::vmat::srgb_to_linear;
+        let overlay_mask = int(&k("g_nWorldOverlayTintMask"), 1);
+        let flags = [
+            int(&k("g_bMaskColorTint"), 1) != 0,
+            int(&k("g_bMaskVertexColorTint"), 1) != 0,
+            overlay_mask != 0,
+            overlay_mask == 2,
+        ]
+        .iter()
+        .zip([1.0, 2.0, 4.0, 8.0])
+        .map(|(&on, bit)| if on { bit } else { 0.0 })
+        .sum::<f32>();
+        let r = &mut l.rows[2 + (n as usize - 2) * UPPER..][..UPPER];
+        r[0] = [con, sat, bri, 1.0];
+        r[1] = [lin(t[0]), lin(t[1]), lin(t[2]), flags];
+        r[2] = [
+            num(&k("g_flRevealOffset"), 0.0),
+            num(&k("g_flRevealSoftness"), 0.125),
+            int(&k("g_bRevealInvert"), 0) as f32,
+            int(&k("g_bRevealUseSecondaryUv"), 0) as f32,
+        ];
+        r[4] = uvt(&k("g_vScaleRotationTranslation"));
+        r[5] = uvt(&k("g_vRevealScaleRotationTranslation"));
+        r[6] = misc(n);
+        l.upper[n as usize - 2] = [colour, tex(&k("g_tRevealMask"))];
+    }
+    l
 }
 
 /// environment_layer's self-illum (decompiled): g_tPacked1's red channel (TextureSelfIllum1,
@@ -497,6 +654,7 @@ fn load_file(
                     // vColorBlendValues: roughness, metalness, self-illum (x10), tint weight.
                     let b = match blend_params.as_deref() {
                         Some((b, 4)) => [b[v * 4], b[v * 4 + 1], b[v * 4 + 2], b[v * 4 + 3]],
+                        _ if paint == Paint::Layers => [0.0; 4],
                         _ => [1.0, 0.0, 0.0, 1.0],
                     };
                     let c = paint.tint(c, b, instance);
@@ -514,6 +672,12 @@ fn load_file(
                         _ if paint == Paint::Simple => [b[0] as f32, b[1] as f32],
                         Some((u, 2)) => [u[v * 2] as f32, u[v * 2 + 1] as f32],
                         _ => [0.0, 0.0],
+                    });
+                    // environment_blend's layer 3 weight (vColorBlendValues.y).
+                    mesh.verts.push(if paint == Paint::Layers {
+                        b[1] as f32
+                    } else {
+                        0.0
                     });
                     if let Some((j, wt)) = joints.as_ref() {
                         mesh.skin.extend((0..4).map(|k| j.0[v * 4 + k] as f32));
@@ -539,8 +703,10 @@ fn load_file(
 enum Paint {
     /// As given (windows, unknown shaders).
     Raw,
-    /// environment_blend/layer: vBlendColorTint, its alpha the weight.
+    /// environment_layer, windows: vBlendColorTint, its alpha the weight.
     Blend,
+    /// environment_blend: as Blend; the alpha carries layer 2's weight (vColorBlendValues.x).
+    Layers,
     /// environment_simple: also the draw's tint, weighted by vColorBlendValues.w (_TEXCOORD_4);
     /// the tint moves from the material factor into the vertex colour, its alpha carries
     /// vColorBlendValues.z (self-illum) and uv1 its xy (roughness, metalness).
@@ -555,9 +721,8 @@ impl Paint {
     fn of(vmat: &Json) -> Paint {
         let int = |k: &str| vmat["IntParams"][k].as_i64().unwrap_or(0) != 0;
         match vmat["ShaderName"].as_str().unwrap_or("") {
-            "environment_blend.vfx"
-            | "environment_layer.vfx"
-            | "environment_parallax_layered.vfx" => Paint::Blend,
+            "environment_blend.vfx" => Paint::Layers,
+            "environment_layer.vfx" | "environment_parallax_layered.vfx" => Paint::Blend,
             "environment_simple.vfx" => Paint::Simple,
             "pbr.vfx" if int("F_PAINT_VERTEX_COLORS") || int("F_VERTEX_COLOR") => Paint::Pbr,
             "pbr.vfx" => Paint::None,
@@ -573,6 +738,7 @@ impl Paint {
         match self {
             Paint::Raw => c,
             Paint::Blend => [paint(0), paint(1), paint(2), 1.0],
+            Paint::Layers => [paint(0), paint(1), paint(2), b[0]],
             Paint::Simple => std::array::from_fn(|i| {
                 if i < 3 {
                     paint(i) * (1.0 + (draw[i] - 1.0) * b[3])
@@ -768,6 +934,10 @@ fn windows(mats: &mut [Material], dir: &Path) {
             Some(p.with_extension("layer3")),
             Some(p.with_extension("layer2")),
             Some(p.with_extension("layer4")),
+            None,
+            None,
+            None,
+            None,
         ];
         m.params[1] = w.glow2;
         m.params[3] = [1.0, w.flags[0], w.flags[1], w.flags[2]];
@@ -1047,6 +1217,9 @@ struct M {
     base: vec4<f32>, emissive: vec4<f32>, p: vec4<f32>, win: vec4<f32>, glow3: vec4<f32>,
     acsb: vec4<f32>, tint: vec4<f32>, overlay: vec4<f32>, npr: vec4<f32>, rim: vec4<f32>,
     layer: vec4<f32>, avg: vec4<f32>,
+    // environment_blend (see `layers`): layer 1's tint mask and vertex colour, its UV transform,
+    // then layers 2 and 3.
+    l1: vec4<f32>, uvt1: vec4<f32>, l2: array<vec4<f32>, 7>, l3: array<vec4<f32>, 7>,
 };
 @group(0) @binding(0) var<uniform> g: G;
 @group(0) @binding(2) var lm_dc: texture_2d<f32>;
@@ -1059,6 +1232,10 @@ struct M {
 @group(1) @binding(4) var t_emit: texture_2d<f32>;
 @group(1) @binding(5) var s: sampler;
 @group(1) @binding(6) var t_overlay: texture_2d<f32>;
+@group(1) @binding(7) var t_l2: texture_2d<f32>;
+@group(1) @binding(8) var t_reveal2: texture_2d<f32>;
+@group(1) @binding(9) var t_l3: texture_2d<f32>;
+@group(1) @binding(10) var t_reveal3: texture_2d<f32>;
 
 struct VO {
     @builtin(position) pos: vec4<f32>,
@@ -1074,6 +1251,7 @@ struct VO {
     @location(8) actor: f32,
     // 1 on a hero's outline hull.
     @location(9) hull: f32,
+    @location(10) blend: f32,
 };
 @group(0) @binding(7) var<storage, read> joints: array<mat4x4<f32>>;
 @group(0) @binding(8) var<storage, read> cubes: array<vec4<f32>>;
@@ -1197,12 +1375,15 @@ fn vertex(p: vec3<f32>, n: vec3<f32>, t: vec4<f32>, uv: vec2<f32>, c: vec4<f32>,
     o.w = p; o.n = n; o.t = t; o.uv = uv; o.c = c; o.lm = lm; o.probe = probe; o.uv1 = uv1;
     o.actor = -1.0;
     o.hull = 0.0;
+    o.blend = 0.0;
     return o;
 }
-@vertex fn vs(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) t: vec4<f32>,
+@vertex fn vs(@location(0) p: vec3<f32>, @location(1) n: vec4<f32>, @location(2) t: vec4<f32>,
               @location(3) uv: vec2<f32>, @location(4) c: vec4<f32>, @location(5) lm: vec2<f32>,
               @location(6) probe: vec3<f32>, @location(7) uv1: vec2<f32>) -> VO {
-    return vertex(p, n, t, uv, c, lm, probe, uv1);
+    var o = vertex(p, n.xyz, t, uv, c, lm, probe, uv1);
+    o.blend = n.w;
+    return o;
 }
 // Animated models: the rest pose skinned by the joint matrices, lit by the actor's ambient cube
 // (probe.x = actor), weighted by the squared normal like the static props' probe light.
@@ -1375,15 +1556,47 @@ fn ggx(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32, f0: vec3<f32>) -> v
 // environment_blend.vfx layer 1: contrast/saturation/brightness, colour tint, then the world
 // overlay: a texture projected along the two most facing world axes, as a signed (2x - 1)
 // brighten/darken through its contrast curves.
-fn layer_albedo(c0: vec3<f32>, w: vec3<f32>, n0: vec3<f32>, tm: f32) -> vec3<f32> {
-    if (m.acsb.w < 0.5) { return c0; }
-    // MatrixColorCorrect2: contrast about the texture's average colour, then saturation about
-    // its luminance, then brightness.
-    var c = max((c0 - m.avg.rgb) * m.acsb.x + m.avg.rgb, vec3<f32>(0.0));
+// MatrixColorCorrect2 (contrast about the texture's average colour, then saturation about its
+// luminance, then brightness), then the colour tint through its mask.
+fn correct(c0: vec3<f32>, avg: vec3<f32>, k: vec3<f32>, tint: vec3<f32>, tm: f32) -> vec3<f32> {
+    var c = max((c0 - avg) * k.x + avg, vec3<f32>(0.0));
     let l = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-    c = (l + (c - l) * m.acsb.y) * m.acsb.z;
-    c = mix(c, c * m.tint.rgb, tm);
-    if (m.overlay.w <= 0.0) { return c; }
+    c = (l + (c - l) * k.y) * k.z;
+    return mix(c, c * tint, tm);
+}
+// A UV transform as environment_blend packs it: [s sin r, s cos r, offset / s].
+fn uvx(uv: vec2<f32>, t: vec4<f32>) -> vec2<f32> {
+    let p = uv + t.zw;
+    return vec2<f32>(t.y * p.x - t.x * p.y, t.x * p.x + t.y * p.y);
+}
+// An upper layer of environment_blend (rows `r`, see `layers`): its colour after correction, tint,
+// vertex colour vc and world overlay factor ofac, and the reveal threshold its weight must pass.
+fn upper(tc: texture_2d<f32>, tr: texture_2d<f32>, r: array<vec4<f32>, 7>, uv: vec2<f32>,
+         uv1: vec2<f32>, vc: vec3<f32>, ofac: vec3<f32>) -> vec4<f32> {
+    let ts = textureSample(tc, s, uvx(uv, r[4]));
+    let rv = textureSample(tr, s, uvx(select(uv, uv1, r[2].w > 0.5), r[5])).r;
+    let b = u32(r[1].w);
+    let tm = saturate((ts.a - 0.5 + r[6].y) * r[6].x + 0.5);
+    let om = select(1.0, select(tm, 1.0 - tm, (b & 8u) != 0u), (b & 4u) != 0u);
+    let c = correct(ts.rgb, r[3].rgb, r[0].xyz, r[1].rgb, select(1.0, tm, (b & 1u) != 0u))
+        * mix(vec3<f32>(1.0), vc, select(1.0, tm, (b & 2u) != 0u) * r[6].z)
+        * mix(vec3<f32>(1.0), ofac, om * r[6].w);
+    let x = select(rv, 1.0 - rv, r[2].z > 0.5);
+    let off = r[2].x * 0.5;
+    let x2 = select(saturate((x - 0.5) * 2.0) * (0.5 - off) + 0.5 + off,
+                    saturate(x * 2.0) * (0.5 + off), x < 0.5);
+    return vec4<f32>(c, clamp(x2, 1e-4, 0.9999) * (1.0 - 2.0 * r[2].y) + r[2].y);
+}
+// How far weight x reveals a layer with threshold th and softness soft.
+fn reveal(x: f32, th: f32, soft: f32) -> f32 {
+    if (x >= 1.0) { return 1.0; }
+    if (soft < 1e-5) { return step(th, x); }
+    return smoothstep(-soft, soft, x - th);
+}
+// The world overlay's factor at world point w (1 without one), which each layer takes by its
+// strength.
+fn overlay_factor(w: vec3<f32>, n0: vec3<f32>) -> vec3<f32> {
+    if (m.overlay.z <= 0.0) { return vec3<f32>(1.0); }
     let a = abs(normalize(n0));
     // Major and second axes, and how much each faces the surface.
     var k1 = 2; var k2 = 0;
@@ -1394,9 +1607,8 @@ fn layer_albedo(c0: vec3<f32>, w: vec3<f32>, n0: vec3<f32>, tm: f32) -> vec3<f32
     let wn = wt / max(wt.x + wt.y, 1e-4);
     let o = (mix(overlay_tex(w, k1), overlay_tex(w, k2), wn.y) * 2.0) - 1.0;
     let bc = m.overlay.x; let dc = m.overlay.y;
-    let f = max(vec3<f32>(0.0), (1.0 - pow(1.0 - max(o, vec3<f32>(0.0)), vec3<f32>(bc))) * bc
+    return max(vec3<f32>(0.0), (1.0 - pow(1.0 - max(o, vec3<f32>(0.0)), vec3<f32>(bc))) * bc
         + (pow(1.0 + min(o, vec3<f32>(0.0)), vec3<f32>(dc)) - 1.0) * dc + 1.0);
-    return mix(c, c * f, m.overlay.w);
 }
 fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     var uv = w.yz;
@@ -1424,15 +1636,34 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         - select(vec2<f32>(0.0), clamp(pt, -m.tint.zz, m.tint.zz) * m.tint.x * pc, win);
     let uv3 = select(i.uv, i.uv1, m.win.z > 0.5)
         - select(vec2<f32>(0.0), clamp(pt, -m.tint.ww, m.tint.ww) * m.tint.y * pc, win);
-    let tb = textureSample(t_base, s, i.uv);
-    // The tint mask (layer_albedo's flags in acsb.w): the colour tint and, for pbr, the vertex
-    // colour (with the draw's tint) go through it.
+    let uvl = uvx(i.uv, m.uvt1);
+    let tb = textureSample(t_base, s, uvl);
+    // The tint mask (layer_albedo's flags in acsb.w): the colour tint, the vertex colour (with
+    // the draw's tint) and the world overlay go through it.
     let tbits = u32(max(m.acsb.w, 1.0)) - 1u;
     let tsample = textureSample(t_overlay, s, i.uv).r;
-    let tmask = select(m.tint.w, tsample, (tbits & 4u) != 0u);
-    let vmask = select(1.0, tmask, (tbits & 2u) != 0u);
-    var base = vec4<f32>(layer_albedo(tb.rgb, i.w, i.n, select(1.0, tmask, (tbits & 1u) != 0u)), tb.a)
-        * vec4<f32>(mix(vec3<f32>(1.0), m.base.rgb * i.c.rgb, vmask), m.base.a * i.c.a);
+    let ta = saturate((tb.a - 0.5 + m.l1.y) * m.l1.x + 0.5);
+    let tmask = select(select(m.tint.w, tsample, (tbits & 4u) != 0u), ta, (tbits & 8u) != 0u);
+    let vmask = select(1.0, tmask, (tbits & 2u) != 0u) * m.l1.z;
+    let vc = m.base.rgb * i.c.rgb;
+    let ofac = overlay_factor(i.w, i.n);
+    let omask = select(1.0, select(tmask, 1.0 - tmask, (tbits & 32u) != 0u), (tbits & 16u) != 0u);
+    var c1 = tb.rgb;
+    if (m.acsb.w >= 0.5) {
+        c1 = correct(tb.rgb, m.avg.rgb, m.acsb.xyz, m.tint.rgb, select(1.0, tmask, (tbits & 1u) != 0u))
+            * mix(vec3<f32>(1.0), ofac, omask * m.overlay.w);
+    }
+    c1 *= mix(vec3<f32>(1.0), vc, vmask);
+    // environment_blend's layers 2 and 3, each revealed by its vertex weight (vColorBlendValues
+    // x, y: the vertex alpha and blend) against its reveal mask.
+    let u2 = upper(t_l2, t_reveal2, m.l2, i.uv, i.uv1, vc, ofac);
+    let u3 = upper(t_l3, t_reveal3, m.l3, i.uv, i.uv1, vc, ofac);
+    if (m.l2[0].w > 99.5) { c1 = mix(c1, u2.rgb, reveal(i.c.a, u2.w, m.l2[2].y)); }
+    if (m.l3[0].w > 99.5) { c1 = mix(c1, u3.rgb, reveal(i.blend, u3.w, m.l3[2].y)); }
+    // The vertex alpha is opacity, except where it carries environment_blend's layer weight,
+    // and the base alpha where it holds the tint mask.
+    let opaque = (tbits & 72u) != 0u;
+    var base = vec4<f32>(c1, select(tb.a * m.base.a * i.c.a, 1.0, opaque));
     // The outline's albedo: npr_dummy.vmat's outline colour (dark and bright alike) over it.
     if (i.hull > 0.5) { base = vec4<f32>(mix(base.rgb, vec3<f32>(0.039, 0.0039, 0.0039), 0.749), base.a); }
     // environment_simple (m.rim.z): opaque; the vertex alpha is its self-illum, uv1 its
@@ -1469,7 +1700,7 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     if (!front && i.hull < 0.5) { nn = -nn; }
     let tt = normalize(i.t.xyz - nn * dot(nn, i.t.xyz));
     let bb = cross(nn, tt) * i.t.w;
-    let tn = textureSample(t_nrm, s, i.uv).xyz * 2.0 - 1.0;
+    let tn = textureSample(t_nrm, s, uvl).xyz * 2.0 - 1.0;
     let n = normalize(tt * tn.x + bb * tn.y + nn * tn.z);
     let v = normalize(g.eye.xyz - i.w);
     let l = -normalize(g.sun_dir.xyz);
@@ -1479,7 +1710,6 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     // that layer glows, and deferred lighting emits it * min(E, 10).
     let m1 = tb.a;
     let m2 = es.a;
-    let vc = m.base.rgb * i.c.rgb;
     let c2 = mix(es.rgb, es.rgb * vc, m.rim.w);
     let c3 = mix(os.rgb, os.rgb * vc, m.win.w);
     let lum = vec3<f32>(0.2125, 0.7154, 0.0721);
@@ -1824,7 +2054,7 @@ fn gpu() -> Result<Gpu, String> {
 const PACKED: usize = 64;
 
 /// Vertices (STRIDE floats each: position, normal, tangent, uv, colour, lightmap uv, probe
-/// light, uv1) as the GPU reads them, about two thirds of the size: normal and tangent as
+/// light, uv1, layer 3 weight, which rides in the normal's w) as the GPU reads them, about two thirds of the size: normal and tangent as
 /// snorm16, colour as unorm8, probe light as f16; positions and uvs stay f32.
 fn pack(verts: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(verts.len() / STRIDE * PACKED);
@@ -1837,7 +2067,7 @@ fn pack(verts: &[f32]) -> Vec<u8> {
             })
         };
         f32s(&mut out, &v[0..3]);
-        snorm(&mut out, [v[3], v[4], v[5], 0.0]);
+        snorm(&mut out, [v[3], v[4], v[5], v[23]]);
         snorm(&mut out, [v[6], v[7], v[8], v[9]]);
         f32s(&mut out, &v[10..12]);
         out.extend(
@@ -2256,6 +2486,10 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             tex_entry(3, true),
             tex_entry(4, true),
             tex_entry(6, true),
+            tex_entry(7, true),
+            tex_entry(8, true),
+            tex_entry(9, true),
+            tex_entry(10, true),
             wgpu::BindGroupLayoutEntry {
                 binding: 5,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -2495,6 +2729,10 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         [255, 255, 255, 255],
         [255, 255, 255, 255],
         [128, 128, 128, 255],
+        [255, 255, 255, 255],
+        [128, 128, 128, 255],
+        [255, 255, 255, 255],
+        [128, 128, 128, 255],
     ];
     let mut binds = Vec::new();
     for (mi, m) in mats.iter().enumerate() {
@@ -2509,7 +2747,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             let key = (mips.and(p.clone()), k);
             views
                 .entry(key)
-                .or_insert_with(|| texture(&gpu, mips, k == 0 || k == 3, fallbacks[k]));
+                .or_insert_with(|| texture(&gpu, mips, matches!(k, 0 | 3 | 5 | 7), fallbacks[k]));
         }
         let mut params = m.params;
         params[9][1] = mi as f32;
@@ -2520,6 +2758,16 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         {
             let [r, g, b] = average(mips);
             params[11] = [r, g, b, 0.0];
+        }
+        for (img, row) in [(5, 14 + 3), (7, 14 + UPPER + 3)] {
+            if let Some(mips) = m.images[img]
+                .as_ref()
+                .and_then(|p| images.get(p))
+                .and_then(Option::as_ref)
+            {
+                let [r, g, b] = average(mips);
+                params[row] = [r, g, b, 0.0];
+            }
         }
         params[2][2] = if m.alpha == Alpha::Mask {
             params[2][2]
@@ -2569,6 +2817,22 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: wgpu::BindingResource::TextureView(view(4)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(view(5)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(view(6)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(view(7)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::TextureView(view(8)),
                 },
             ],
         }));
@@ -3603,7 +3867,47 @@ const BAKED: f32 = 1.0;
 
 #[cfg(test)]
 mod tests {
-    use super::{PACKED, STRIDE, average, bc3, is_bc, pack};
+    use super::{PACKED, STRIDE, UPPER, average, bc3, is_bc, layers, pack};
+
+    #[test]
+    fn blend_layers_read_from_the_vmat() {
+        let dir = std::env::temp_dir().join("s2fm-layers-test");
+        let tex = dir.join("m");
+        std::fs::create_dir_all(&tex).unwrap();
+        for n in ["c1", "c2", "c3", "r3"] {
+            std::fs::write(tex.join(format!("{n}.png")), b"").unwrap();
+        }
+        let vmat = serde_json::json!({
+            "ShaderName": "environment_blend.vfx",
+            "IntParams": {"F_LAYER_COUNT": 1, "g_nWorldOverlayTintMask3": 2, "g_bModelTint2": 0},
+            "FloatParams": {"g_flRevealSoftness3": 0.0, "g_flRevealOffset2": -0.95},
+            "VectorParams": {
+                "g_vScaleRotationTranslation1": [0.5, 90.0, 1.0, 0.0],
+                "g_vAlbedoContrastSaturationBrightness2": [1.0, 1.0, 0.61, 0.0],
+            },
+            "TextureParams": {
+                "g_tColor1": "m/c1.vtex", "g_tColor2": "m/c2.vtex",
+                "g_tColor3": "m/c3.vtex", "g_tRevealMask3": "m/r3.vtex",
+            },
+        });
+        let l = layers(&dir.join("map/x.gltf"), &vmat);
+        assert_eq!(l.base, Some(tex.join("c1.png")));
+        assert_eq!(l.upper[0], [Some(tex.join("c2.png")), None]);
+        assert_eq!(l.upper[1][1], Some(tex.join("r3.png")));
+        // [s sin r, s cos r, offset / s]
+        let t = l.rows[1];
+        assert!(
+            (t[0] - 0.5).abs() < 1e-6 && t[1].abs() < 1e-6 && t[2] == 2.0,
+            "{t:?}"
+        );
+        let (l2, l3) = (&l.rows[2..2 + UPPER], &l.rows[2 + UPPER..]);
+        assert_eq!(l2[0], [1.0, 1.0, 0.61, 1.0]);
+        assert_eq!(l2[2], [-0.95, 0.125, 0.0, 0.0]);
+        assert_eq!(l2[6][2], 0.0, "no model tint");
+        // All masks on by default; layer 3's world overlay inverted.
+        assert_eq!((l2[1][3], l3[1][3]), (7.0, 15.0));
+        assert_eq!(l3[2][1], 0.0);
+    }
     #[test]
     fn vertex_tint_follows_each_shader() {
         use super::Paint;
