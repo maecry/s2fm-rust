@@ -8,4 +8,6 @@ pub mod probes;
 pub mod render;
 pub mod shot;
 pub mod timeline;
+#[cfg(feature = "render")]
+pub mod vmat;
 pub mod vpk;

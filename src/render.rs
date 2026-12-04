@@ -12,8 +12,8 @@ use std::time::Instant;
 use wgpu::util::DeviceExt;
 
 /// Vertex: Source-inch position, normal, tangent (xyz, w = bitangent sign), uv, colour,
-/// lightmap uv (-1 when the primitive has none), probe irradiance (r = -1: none).
-const STRIDE: usize = 21;
+/// lightmap uv (-1 when the primitive has none), probe irradiance (r = -1: none), secondary uv.
+const STRIDE: usize = 23;
 const MSAA: u32 = 4;
 /// shortcut: textures are capped at this size (plenty for 1080p); raise it for close-ups.
 const MAX_TEX: u32 = 2048;
@@ -27,10 +27,13 @@ enum Alpha {
 }
 
 struct Material {
+    name: String,
     /// base colour, normal, ORM, emissive image files.
+    /// Windows: layer 3 (`<vmat>.layer3`) and layer 2 (`<vmat>.layer2`) in base and emissive.
     images: [Option<PathBuf>; 4],
-    /// base colour factor, emissive factor (w unused), (metallic, roughness, alpha cutoff, unlit).
-    params: [[f32; 4]; 3],
+    /// base colour factor, emissive factor (w unused), (metallic, roughness, alpha cutoff, unlit),
+    /// window (1 = window, layer 2 on uv1, layer 3 on uv1, layer 3 vertex colour strength).
+    params: [[f32; 4]; 4],
     alpha: Alpha,
     two_sided: bool,
 }
@@ -51,6 +54,7 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
         base[..3].copy_from_slice(&[1.0; 3]);
     }
     Material {
+        name: m["name"].as_str().unwrap_or_default().to_string(),
         images: [
             g.image(file, &pbr["baseColorTexture"]),
             g.image(file, &m["normalTexture"]),
@@ -71,6 +75,7 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
                 num(&m["alphaCutoff"], 0.5),
                 if unlit { 1.0 } else { 0.0 },
             ],
+            [0.0; 4],
         ],
         alpha,
         two_sided: m["doubleSided"].as_bool().unwrap_or(false),
@@ -122,6 +127,7 @@ fn load_file(path: &Path, mats: &mut Vec<Material>) -> Result<Mesh, String> {
             // Source2Viewer names the lightmap UV like any other 2D TEXCOORD_n (n >= 1, draw-call
             // order). shortcut: guessed as the last of TEXCOORD_1/2 that stays inside the atlas;
             // read the material's vertex shader inputs if surfaces come out lit wrongly.
+            let uv1 = attr("TEXCOORD_1");
             let lm = ["TEXCOORD_2", "TEXCOORD_1"]
                 .iter()
                 .filter_map(|k| attr(k))
@@ -178,6 +184,10 @@ fn load_file(path: &Path, mats: &mut Vec<Material>) -> Result<Mesh, String> {
                     None => [-1.0, -1.0],
                 });
                 mesh.verts.extend([-1.0, 0.0, 0.0]);
+                mesh.verts.extend(match &uv1 {
+                    Some((u, 2)) => [u[v * 2] as f32, u[v * 2 + 1] as f32],
+                    _ => [0.0, 0.0],
+                });
             }
             let start = mesh.indices.len() as u32;
             match p["indices"].as_u64().and_then(|a| g.read(a as usize)) {
@@ -284,11 +294,51 @@ fn probe_light(meshes: &mut [Mesh], map_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Window light per unit of vmat emissive level. shortcut: calibrated by eye against SFM frames
+/// of dl_midtown (gain 6 matched, 3 was too dark); derive it from the shader if another map is off.
+const WINDOW_GLOW: f32 = 6.0;
+
+/// Gives the window materials (decompiled vmats under `dir`) their lit layers; see vmat.rs.
+fn windows(mats: &mut [Material], dir: &Path) {
+    let vmats = crate::vmat::index(dir);
+    for m in mats {
+        let Some(p) = vmats.get(&m.name) else {
+            continue;
+        };
+        let kv = crate::vmat::parse(&std::fs::read_to_string(p).unwrap_or_default());
+        let Some(w) = crate::vmat::window(&kv) else {
+            continue;
+        };
+        m.images = [
+            Some(p.with_extension("layer3")),
+            None,
+            None,
+            Some(p.with_extension("layer2")),
+        ];
+        let k = WINDOW_GLOW;
+        m.params[0] = [w.glow3[0] * k, w.glow3[1] * k, w.glow3[2] * k, 1.0];
+        m.params[1] = [w.glow2[0] * k, w.glow2[1] * k, w.glow2[2] * k, 0.0];
+        m.params[3] = [1.0, w.flags[0], w.flags[1], w.flags[2]];
+        m.alpha = Alpha::Opaque;
+    }
+}
+
 /// RGBA8 mip chain of an image, its largest side at most MAX_TEX.
 type Mips = Vec<(u32, u32, Vec<u8>)>;
 
 fn decode(path: &Path) -> Option<Mips> {
-    let mut img = image::open(path).ok()?.to_rgba8();
+    let mut img = match path.extension().and_then(|e| e.to_str()) {
+        Some(e @ ("layer2" | "layer3")) => {
+            let vmat = path.with_extension("vmat");
+            // Texture paths in a vmat start at the folder holding `materials/`.
+            let root = vmat
+                .ancestors()
+                .find(|a| a.ends_with("materials"))?
+                .parent()?;
+            crate::vmat::layer(&vmat, root, if e == "layer2" { 2 } else { 3 })?
+        }
+        _ => image::open(path).ok()?.to_rgba8(),
+    };
     while img.width() > MAX_TEX || img.height() > MAX_TEX {
         img = half(&img);
     }
@@ -426,7 +476,7 @@ struct G {
     curve1: vec4<f32>,
     lm: vec4<f32>,          // atlas uv of the lightmap cut's corner, 1 / its size (0: none)
 };
-struct M { base: vec4<f32>, emissive: vec4<f32>, p: vec4<f32> };
+struct M { base: vec4<f32>, emissive: vec4<f32>, p: vec4<f32>, win: vec4<f32> };
 @group(0) @binding(0) var<uniform> g: G;
 @group(0) @binding(2) var lm_dc: texture_2d<f32>;
 @group(0) @binding(3) var lm_dir: texture_2d<f32>;
@@ -447,13 +497,14 @@ struct VO {
     @location(4) c: vec4<f32>,
     @location(5) lm: vec2<f32>,
     @location(6) probe: vec3<f32>,
+    @location(7) uv1: vec2<f32>,
 };
 @vertex fn vs(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) t: vec4<f32>,
               @location(3) uv: vec2<f32>, @location(4) c: vec4<f32>, @location(5) lm: vec2<f32>,
-              @location(6) probe: vec3<f32>) -> VO {
+              @location(6) probe: vec3<f32>, @location(7) uv1: vec2<f32>) -> VO {
     var o: VO;
     o.pos = vec4<f32>(p, 1.0) * g.clip;
-    o.w = p; o.n = n; o.t = t; o.uv = uv; o.c = c; o.lm = lm; o.probe = probe;
+    o.w = p; o.n = n; o.t = t; o.uv = uv; o.c = c; o.lm = lm; o.probe = probe; o.uv1 = uv1;
     return o;
 }
 
@@ -472,6 +523,15 @@ fn ggx(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32, f0: vec3<f32>) -> v
 }
 
 @fragment fn fs(i: VO, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if (m.win.x > 0.5) {
+        // Window: the glowing shade (layer 2, alpha = its coverage) over the interior (layer 3).
+        let s2 = textureSample(t_emit, s, select(i.uv, i.uv1, m.win.y > 0.5));
+        let s3 = textureSample(t_base, s, select(i.uv, i.uv1, m.win.z > 0.5)).rgb;
+        let e3 = s3 * m.base.rgb * mix(vec3<f32>(1.0), i.c.rgb, m.win.w);
+        let col = mix(e3, s2.rgb * m.emissive.rgb, s2.a);
+        let fog = clamp((length(g.eye.xyz - i.w) - g.fog_range.x) / (g.fog_range.y - g.fog_range.x), 0.0, 1.0);
+        return vec4<f32>(mix(col, g.fog.rgb, fog), 1.0);
+    }
     let base = textureSample(t_base, s, i.uv) * m.base * i.c;
     if (m.p.z >= 0.0 && base.a < m.p.z) { discard; }
     let emit = textureSample(t_emit, s, i.uv).rgb * m.emissive.rgb;
@@ -613,6 +673,8 @@ fn texture(gpu: &Gpu, mips: Option<&Mips>, srgb: bool, fallback: [u8; 4]) -> wgp
             },
         );
     }
+    // Hand the staging copy to the GPU now; queued, every texture would be held twice in memory.
+    gpu.queue.submit([]);
     tex.create_view(&Default::default())
 }
 
@@ -676,6 +738,10 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         .iter()
         .map(|f| load_file(f, &mut mats))
         .collect::<Result<Vec<_>, _>>()?;
+    windows(
+        &mut mats,
+        &assets.join("deadlock/maps").join(name).join("materials"),
+    );
     let mut paths: Vec<PathBuf> = mats
         .iter()
         .flat_map(|m| m.images.iter().flatten().cloned())
@@ -924,7 +990,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         bind_group_layouts: &[Some(&glayout), Some(&mlayout)],
         immediate_size: 0,
     });
-    let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x2, 4 => Float32x4, 5 => Float32x2, 6 => Float32x3];
+    let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x2, 4 => Float32x4, 5 => Float32x2, 6 => Float32x3, 7 => Float32x2];
     // Pipelines by (alpha, two-sided).
     let pipeline = |alpha: Alpha, two_sided: bool| {
         d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
