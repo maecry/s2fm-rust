@@ -1704,10 +1704,24 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     let pb = cross(pn, i.t.xyz) * select(-1.0, 1.0, i.t.w > 0.0);
     let pt = vec2<f32>(dot(pv, i.t.xyz), dot(pv, pb));
     let pc = 1.0 / dot(pv, pn);
+    // A layer on the secondary uv slides in that uv's own tangent frame, which the PS builds
+    // from its screen derivatives and the position's.
+    let dpx = dpdxFine(i.w);
+    let dpy = dpdyFine(i.w);
+    let dux = dpdxFine(i.uv1);
+    let duy = dpdyFine(i.uv1);
+    let det = dux.x * duy.y - dux.y * duy.x;
+    let sg = select(1.0, -1.0, det < 0.0);
+    let t1r = ((dpx - pn * dot(dpx, pn)) * duy.y - (dpy - pn * dot(dpy, pn)) * dux.y) * sg;
+    let t1 = select(t1r, normalize(t1r), abs(det) > 0.0);
+    let s1 = sg * select(1.0, -1.0, dot(dpy, cross(pn, dpx)) < 0.0);
+    let pt1 = vec2<f32>(dot(pv, t1), dot(pv, cross(pn, t1) * s1));
+    let pt2 = select(pt, pt1, m.win.y > 0.5);
+    let pt3 = select(pt, pt1, m.win.z > 0.5);
     let uv2 = select(i.uv, i.uv1, m.win.y > 0.5)
-        - select(vec2<f32>(0.0), clamp(pt, -m.tint.zz, m.tint.zz) * m.tint.x * pc, win);
+        - select(vec2<f32>(0.0), clamp(pt2, -m.tint.zz, m.tint.zz) * m.tint.x * pc, win);
     let uv3 = select(i.uv, i.uv1, m.win.z > 0.5)
-        - select(vec2<f32>(0.0), clamp(pt, -m.tint.ww, m.tint.ww) * m.tint.y * pc, win);
+        - select(vec2<f32>(0.0), clamp(pt3, -m.tint.ww, m.tint.ww) * m.tint.y * pc, win);
     let uvl = uvx(i.uv, m.uvt1);
     let tb = textureSample(t_base, s, uvl);
     // The tint mask (layer_albedo's flags in acsb.w): the colour tint, the vertex colour (with
