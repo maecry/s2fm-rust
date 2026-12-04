@@ -317,8 +317,9 @@ fn layer_albedo(file: &Path, vmat: &Json) -> Option<([[f32; 4]; 3], Option<PathB
 /// reveal [offset, softness, invert, on uv1], its average colour (set when decoded), its and
 /// its reveal's UV transforms, [tint mask contrast, brightness, vertex colour strength, world
 /// overlay strength].
-/// shortcut: the upper layers' normals, roughness, metalness and self-illum, and their border
-/// effects (g_bBorderEffectsN), are left out; add them if blended walls read wrong up close.
+/// Row 3's w holds the layer's metalness.
+/// shortcut: the upper layers' normals, roughness and self-illum, and their border effects
+/// (g_bBorderEffectsN), are left out; add them if blended walls read wrong up close.
 struct Layers {
     base: Option<PathBuf>,
     /// Layers 2 and 3: colour, reveal mask.
@@ -434,6 +435,15 @@ fn layers(file: &Path, vmat: &Json) -> Layers {
             int(&k("g_bRevealInvert"), 0) as f32,
             int(&k("g_bRevealUseSecondaryUv"), 0) as f32,
         ];
+        // Its metalness: saturate((g - 0.5 + brightness) * contrast + 0.5), g g_tPacked's green,
+        // the compiled default (1, 0) without the vector.
+        // shortcut: g taken as 0 (the default_selfillum texture most layers use); 332 of
+        // dl_midtown's upper layers pack a real one, not read yet.
+        let [mc, mb, _, _] = vec(
+            &k("g_vLayerMetalnessContrastBrightness"),
+            [1.0, 0.0, 0.0, 0.0],
+        );
+        r[3] = [0.5, 0.5, 0.5, ((mb - 0.5) * mc + 0.5).clamp(0.0, 1.0)];
         r[4] = uvt(&k("g_vScaleRotationTranslation"));
         r[5] = uvt(&k("g_vRevealScaleRotationTranslation"));
         r[6] = misc(n);
@@ -1700,7 +1710,8 @@ fn env_light(albedo: vec3<f32>, metal: f32, f0: vec3<f32>, nv0: f32, rough: f32,
     let lum = vec3<f32>(0.2125, 0.7154, 0.0721);
     // The specular normalized to the baked diffuse, never brightened: the deferred shader caps
     // the ratio at max(rough * m0.x + m0.y, 1), m0 from lb_cubemap_normalization_max and
-    // _roughness_begin, which citadel's gameinfo.gi sets to 0 ("Disable Cubemap Brightening").
+    // _roughness_begin; citadel's gameinfo.gi sets the max to 1 ("Disable Cubemap Brightening";
+    // the installed Grimoire performance mod makes it 0, the same cap).
     let ratio = min(dot(irr, lum) / max(slum, 1e-5), 1.0);
     let occ = saturate((pow(nv + ssao, rough * rough) - 1.0) + ssao);
     return diff + (fe * sirr * ratio + ms * irr) * occ;
@@ -1837,8 +1848,9 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     // x, y: the vertex alpha and blend) against its reveal mask.
     let u2 = upper(t_l2, t_reveal2, m.l2, i.uv, i.uv1, vc, ofac);
     let u3 = upper(t_l3, t_reveal3, m.l3, i.uv, i.uv1, vc, ofac);
-    if (m.l2[0].w > 0.5) { c1 = mix(c1, u2.rgb, reveal(i.c.a, u2.w, m.l2[2].y)); }
-    if (m.l3[0].w > 0.5) { c1 = mix(c1, u3.rgb, reveal(i.blend, u3.w, m.l3[2].y)); }
+    let w2 = select(0.0, reveal(i.c.a, u2.w, m.l2[2].y), m.l2[0].w > 0.5);
+    let w3 = select(0.0, reveal(i.blend, u3.w, m.l3[2].y), m.l3[0].w > 0.5);
+    c1 = mix(mix(c1, u2.rgb, w2), u3.rgb, w3);
     // The vertex alpha is opacity, except where it carries environment_blend's layer weight,
     // and the base alpha where it holds the tint mask.
     let opaque = (tbits & 72u) != 0u;
@@ -1874,7 +1886,10 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     let ao = orm.r;
     // environment_blend's layer contrast/brightness: saturate((x - 0.5 + b) * c + 0.5).
     let rough = clamp(select((orm.g * m.p.y - 0.5 + m.layer.y) * m.layer.x + 0.5, i.uv1.x, simple), 0.04, 1.0);
-    let metal = saturate(select((orm.b * m.p.x - 0.5 + m.layer.w) * m.layer.z + 0.5, i.uv1.y, simple));
+    // Metalness blends across environment_blend's layers like the colour (the G-buffer's
+    // mix(metal1, metal2, w)); upper layers' in row 3's w.
+    let metal1 = saturate(select((orm.b * m.p.x - 0.5 + m.layer.w) * m.layer.z + 0.5, i.uv1.y, simple));
+    let metal = mix(mix(metal1, m.l2[3].w, w2), m.l3[3].w, w3);
     var nn = normalize(i.n);
     if (!front && i.hull < 0.5) { nn = -nn; }
     let tt = normalize(i.t.xyz - nn * dot(nn, i.t.xyz));
@@ -1950,8 +1965,10 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         let rn = normalize(mix(n, reflect(-v, n), k * (sqrt(k) + rough * rough)));
         // The env cubemaps, mixed with the lightmap toward the reflection by
         // mix(saturate((rough - lo) / (hi - lo)), 0, metal), (lo, hi) r_environment_map_roughness_range,
-        // which citadel's gameinfo.gi sets to (0.001, 0.001), hi nudged just above lo (client.dll):
-        // every roughness (>= 0.05 here) takes the lightmap, so only metalness brings in the cubes.
+        // (0.001, 0.001) in the installed gameinfo.gi (the Grimoire performance mod; client.dll's
+        // default is (0.2, 0.3), which leaves the SFM plates' asphalt 0.6 stops darker than
+        // this), hi nudged just above lo (client.dll): every roughness (>= 0.05 here) takes the
+        // lightmap, so only metalness brings in the cubes.
         let sl = lm_eval(dc, u, rn);
         let lum = vec3<f32>(0.2125, 0.7154, 0.0721);
         let rr = max(rough, 0.05);
@@ -3117,7 +3134,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 .and_then(Option::as_ref)
             {
                 let [r, g, b] = average(mips);
-                params[row] = [r, g, b, 0.0];
+                params[row] = [r, g, b, params[row][3]];
             }
         }
         params[2][2] = if m.alpha == Alpha::Mask {
