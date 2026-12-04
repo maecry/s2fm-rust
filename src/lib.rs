@@ -5,6 +5,8 @@ pub mod bake;
 pub mod dmx;
 #[cfg(feature = "render")]
 pub mod effects;
+#[cfg(feature = "render")]
+pub mod fog;
 pub mod gltf;
 #[cfg(feature = "render")]
 pub mod probes;

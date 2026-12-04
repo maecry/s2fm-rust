@@ -1468,6 +1468,80 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     return vec4<f32>(col, base.a);
 }
 
+// Volumetric fog (fog.rs; cs_volumetric_fog.vfx and deferred_fogging.vfx's D_VOLUMETRIC_FOG,
+// decompiled): per froxel the densest fog volume's density and the baked irradiance volume's
+// light, integrated front to back into in-scattered light and transmittance; each pixel's
+// colour becomes colour * transmittance + in-scatter at its depth.
+// shortcut: no fog noise, no blue-noise jitter or temporal filter, no barn lights in the fog,
+// and our own froxel grid (FOG_N, slices log-spaced to DrawDistance); add the lights if lamp
+// halos show in SFM's fog.
+struct FogP { lo: vec4<f32>, inv: vec4<f32>, k: vec4<f32>, fade: vec4<f32>, tint: vec4<f32> };
+struct FogVol { r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, p: vec4<f32>, tint: vec4<f32> };
+@group(0) @binding(14) var fog_ind: texture_3d<f32>;
+@group(0) @binding(15) var fog_s: sampler;
+@group(0) @binding(16) var<uniform> fp: FogP;
+@group(0) @binding(17) var<storage, read> fog_vols: array<FogVol>;
+@group(0) @binding(18) var froxels_out: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(19) var froxels: texture_3d<f32>;
+const FOG_N = vec3<u32>(160u, 90u, 64u);
+// View depth of froxel slice coordinate t (0..1), and back.
+fn fog_depth(t: f32) -> f32 { return 16.0 * (exp2(t * log2(fp.k.z / 16.0 + 1.0)) - 1.0); }
+fn fog_t(d: f32) -> f32 { return log2(d / 16.0 + 1.0) / log2(fp.k.z / 16.0 + 1.0); }
+@compute @workgroup_size(8, 8, 1) fn cs_fog(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= FOG_N.x || id.y >= FOG_N.y) { return; }
+    let ndc = vec2<f32>((f32(id.x) + 0.5) / f32(FOG_N.x) * 2.0 - 1.0,
+                        1.0 - (f32(id.y) + 0.5) / f32(FOG_N.y) * 2.0);
+    let r0 = g.clip[0].xyz;
+    let r1 = g.clip[1].xyz;
+    // The ray per unit of view depth.
+    let ray = g.clip[3].xyz + ndc.x * r0 / dot(r0, r0) + ndc.y * r1 / dot(r1, r1);
+    let rl = length(ray);
+    var tau = 0.0;
+    var sc = vec3<f32>(0.0);
+    var prev = 0.0;
+    for (var k = 0u; k < FOG_N.z; k++) {
+        let d1 = fog_depth(f32(k + 1u) / f32(FOG_N.z));
+        let dm = fog_depth((f32(k) + 0.5) / f32(FOG_N.z));
+        let p = vec4<f32>(g.eye.xyz + ray * dm, 1.0);
+        var dens = 0.0;
+        var ind = fp.k.y;
+        var tint = fp.tint.rgb;
+        for (var v = 0u; v < u32(fp.lo.w); v++) {
+            let fv = fog_vols[v];
+            let u = vec3<f32>(dot(fv.r0, p), dot(fv.r1, p), dot(fv.r2, p));
+            if (any(u != saturate(u))) { continue; }
+            let a = abs(u * 2.0 - 1.0);
+            var f = 1.0;
+            if (fv.p.x < 0.5) { f = saturate(1.0 - max(a.x, max(a.y, a.z))); }
+            else if (fv.p.x < 1.5) { f = saturate(1.0 - length(a)); }
+            let w = pow(f, fv.p.z);
+            if (w > 0.0) {
+                if (fv.p.w >= 0.0) { ind = mix(ind, fv.p.w, w); }
+                dens = max(dens, saturate(w * fv.p.y));
+                tint = mix(tint, fv.tint.rgb, w * fv.tint.w);
+            }
+        }
+        let fade = saturate((dm - fp.fade.x) / max(fp.fade.y - fp.fade.x, 1e-3));
+        let st = dens * (d1 - prev) * rl * fp.k.x * fade;
+        if (st > 0.0) {
+            let light = textureSampleLevel(fog_ind, fog_s, (p.xyz - fp.lo.xyz) * fp.inv.xyz, 0.0).rgb;
+            sc += light * ind * tint * st * exp(-tau);
+            tau += st;
+        }
+        prev = d1;
+        textureStore(froxels_out, vec3<u32>(id.xy, k), vec4<f32>(sc, exp(-tau)));
+    }
+}
+// Over the HDR image, blended as colour * alpha + in-scatter; the sky (no depth) unfogged.
+@fragment fn fs_fog(@builtin(position) q: vec4<f32>) -> @location(0) vec4<f32> {
+    let dz = textureLoad(scene_depth, vec2<i32>(q.xy), 0);
+    if (dz <= 1e-7) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    let uv = q.xy / vec2<f32>(textureDimensions(scene_depth));
+    // Slice k holds the fog up to its far edge, (k + 1) / FOG_N.z.
+    let t = fog_t(g.clip[2].w / dz) - 0.5 / f32(FOG_N.z);
+    return textureSampleLevel(froxels, fog_s, vec3<f32>(uv, t), 0.0);
+}
+
 // Full-screen tone map: Hable's filmic curve with the map's post-process parameters.
 @group(0) @binding(1) var hdr: texture_2d<f32>;
 fn hable(x: vec3<f32>) -> vec3<f32> {
@@ -2820,6 +2894,239 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             &up[k],
         ));
     }
+    // Volumetric fog: the map's controller and volumes, its baked light, the froxels (cs_fog)
+    // and the pass that lays them over the HDR image (fs_fog). None without them.
+    let map_dir = assets.join("deadlock/maps").join(name);
+    let fog = match std::fs::read_to_string(map_dir.join("default_ents.vents"))
+        .ok()
+        .and_then(|t| crate::fog::parse(&t))
+    {
+        Some(f) => crate::fog::load_volume(&map_dir.join("lightmaps/fog"))?.map(|v| (f, v)),
+        None => None,
+    };
+    let fog_gpu = fog.map(|(f, (vw, vh, vd, data))| {
+        let ind = d.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: vw,
+                height: vh,
+                depth_or_array_layers: vd,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rg11b10Ufloat,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &ind,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(vw * 4),
+                rows_per_image: Some(vh),
+            },
+            wgpu::Extent3d {
+                width: vw,
+                height: vh,
+                depth_or_array_layers: vd,
+            },
+        );
+        let ind = ind.create_view(&Default::default());
+        let frox = d
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 160,
+                    height: 90,
+                    depth_or_array_layers: 64,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let inv: [f32; 3] = std::array::from_fn(|k| 1.0 / (f.hi[k] - f.lo[k]).max(1e-3));
+        let n = f.volumes.len() as f32;
+        let params: [f32; 20] = [
+            f.lo[0],
+            f.lo[1],
+            f.lo[2],
+            n,
+            inv[0],
+            inv[1],
+            inv[2],
+            0.0,
+            f.extinction,
+            f.indirect,
+            f.far,
+            n,
+            f.fade[0],
+            f.fade[1],
+            0.0,
+            0.0,
+            f.tint[0],
+            f.tint[1],
+            f.tint[2],
+            0.0,
+        ];
+        let params = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytes(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        // A storage binding cannot be empty: one zero volume past the count.
+        let mut vols = f.volumes.clone();
+        vols.push([[0.0; 4]; 5]);
+        let vols = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytes(&vols),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let cs = wgpu::ShaderStages::COMPUTE;
+        let fs = wgpu::ShaderStages::FRAGMENT;
+        let tex3 = |binding, visibility| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D3,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let sampler = |visibility| wgpu::BindGroupLayoutEntry {
+            binding: 15,
+            visibility,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        let cs_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                uniform(0, cs),
+                tex3(14, cs),
+                sampler(cs),
+                uniform(16, cs),
+                storage(17, cs),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 18,
+                    visibility: cs,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let fs_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                uniform(0, fs),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: fs,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                sampler(fs),
+                uniform(16, fs),
+                tex3(19, fs),
+            ],
+        });
+        let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+        let cs_bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &cs_layout,
+            entries: &[
+                entry(0, gbuf.as_entire_binding()),
+                entry(14, wgpu::BindingResource::TextureView(&ind)),
+                entry(15, wgpu::BindingResource::Sampler(&lm_sampler)),
+                entry(16, params.as_entire_binding()),
+                entry(17, vols.as_entire_binding()),
+                entry(18, wgpu::BindingResource::TextureView(&frox)),
+            ],
+        });
+        let fs_bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &fs_layout,
+            entries: &[
+                entry(0, gbuf.as_entire_binding()),
+                entry(9, wgpu::BindingResource::TextureView(&scene_depth)),
+                entry(15, wgpu::BindingResource::Sampler(&lm_sampler)),
+                entry(16, params.as_entire_binding()),
+                entry(19, wgpu::BindingResource::TextureView(&frox)),
+            ],
+        });
+        let cs_pipe = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: Some(&d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&cs_layout)],
+                immediate_size: 0,
+            })),
+            module: &module,
+            entry_point: Some("cs_fog"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let fs_pipe = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(&d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&fs_layout)],
+                immediate_size: 0,
+            })),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_full"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_fog"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::SrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        (cs_pipe, cs_bind, fs_pipe, fs_bind)
+    });
     let tone_bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &tone_layout,
@@ -3056,6 +3363,30 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                         pass.set_vertex_buffer(0, sprite_buf.slice(..));
                         pass.draw(0..6, 0..sprites.len() as u32);
                     }
+                }
+                if let Some((cs_pipe, cs_bind, fs_pipe, fs_bind)) = &fog_gpu {
+                    {
+                        let mut pass = enc.begin_compute_pass(&Default::default());
+                        pass.set_pipeline(cs_pipe);
+                        pass.set_bind_group(0, cs_bind, &[]);
+                        pass.dispatch_workgroups(160 / 8, 90_u32.div_ceil(8), 1);
+                    }
+                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: None,
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &resolved,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(fs_pipe);
+                    pass.set_bind_group(0, fs_bind, &[]);
+                    pass.draw(0..3, 0..1);
                 }
                 for (pipe, bind, view) in &bloom_passes {
                     let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
