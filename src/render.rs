@@ -791,6 +791,39 @@ fn cut(rect: [f32; 4], w: u32, h: u32) -> ([u32; 2], [u32; 2]) {
     )
 }
 
+/// Size of the BRDF lookup (textures/dev/brdf_lut).
+const BRDF_LUT: u32 = 64;
+
+/// The split-sum BRDF lookup the deferred shader reads (g_tBRDFLookup: textures/dev/brdf_lut,
+/// layer 1, decoded by Source2Viewer), as RGBA f16 bits; without it, Karis's analytic fit of the
+/// same terms (x at f0 0, y at f0 1) over (roughness, sqrt(1 - n.v)) texel centres.
+fn brdf_lut(path: &Path) -> Vec<u16> {
+    let f16 = |c: f32| half::f16::from_f32(c).to_bits();
+    if let Ok(img) = image::open(path).map(|i| i.into_rgba32f())
+        && img.dimensions() == (BRDF_LUT, BRDF_LUT)
+    {
+        return img.pixels().flat_map(|p| p.0).map(f16).collect();
+    }
+    let n = BRDF_LUT as f32;
+    (0..BRDF_LUT * BRDF_LUT)
+        .flat_map(|k| {
+            let rough = ((k % BRDF_LUT) as f32 + 0.5) / n;
+            let s = ((k / BRDF_LUT) as f32 + 0.5) / n;
+            let nv = 1.0 - s * s;
+            let r = [
+                1.0 - rough,
+                0.0425 - 0.0275 * rough,
+                1.04 - 0.572 * rough,
+                0.022 * rough - 0.04,
+            ];
+            let a004 = (r[0] * r[0]).min((-9.28 * nv).exp2()) * r[0] + r[1];
+            let (scale, bias) = (-1.04 * a004 + r[2], 1.04 * a004 + r[3]);
+            [bias, scale + bias, 0.0, 1.0]
+        })
+        .map(f16)
+        .collect()
+}
+
 /// The map's baked lighting, decoded by the Source2Viewer CLI next to its `.vtex_c` files:
 /// irradiance (HDR) and its direction, cut to atlas `rect`.
 /// Returns width, height, irradiance as RGBA f16 bits, direction as RGBA8.
@@ -1450,6 +1483,44 @@ fn probe_irr(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     }
     return vec4<f32>(0.0, 0.0, 0.0, -1.0);
 }
+// The map's env cubemaps (cubemaps.rs): five vec4s per map (origin, cos -yaw; mins, sin -yaw;
+// maxs, array layer; 1 / edge fade; normalization SH), and the prefiltered cube array.
+@group(0) @binding(22) var<storage, read> emaps: array<vec4<f32>>;
+@group(0) @binding(23) var ecube: texture_cube_array<f32>;
+// The last mip, which roughness 1 samples (Source2Viewer GetEnvMapLOD: sqrt(rough) * last mip).
+const ENV_LAST_MIP: f32 = 6.0;
+struct EnvSpec { c: vec3<f32>, norm: f32, acc: f32 }
+// The deferred lighting shader's env map loop: front to back, each map taking smoothstep(its
+// edge fade) of what is left, sampled toward the reflection r box-projected (mixed back to r
+// as roughness grows) at mip sqrt(rough) * last; `norm` its normalization SH at n, summed alike.
+// Each sample is scaled by the map's m_Entity_Color * m_Entity_flBrightness (client.dll), which
+// dl_midtown's lump leaves at their defaults: taken as 1.
+fn env_spec(p: vec3<f32>, n: vec3<f32>, r: vec3<f32>, rough: f32) -> EnvSpec {
+    var out = EnvSpec(vec3<f32>(0.0), 0.0, 0.0);
+    let lod = ENV_LAST_MIP * sqrt(rough);
+    for (var k = 0u; k < arrayLength(&emaps) / 5u; k++) {
+        let o = emaps[k * 5u];
+        let lo = emaps[k * 5u + 1u];
+        let hi = emaps[k * 5u + 2u];
+        let d = p - o.xyz;
+        let l = vec3<f32>(d.x * o.w - d.y * lo.w, d.x * lo.w + d.y * o.w, d.z);
+        let inv = emaps[k * 5u + 3u].xyz;
+        let f0 = saturate((l - lo.xyz) * inv);
+        let f1 = saturate((hi.xyz - l) * inv);
+        let fade = min(min(f0.x, min(f0.y, f0.z)), min(f1.x, min(f1.y, f1.z)));
+        if (fade <= 0.0) { continue; }
+        let rl = vec3<f32>(r.x * o.w - r.y * lo.w, r.x * lo.w + r.y * o.w, r.z);
+        let t = max((hi.xyz - l) / rl, (lo.xyz - l) / rl);
+        let boxed = normalize(l + rl * abs(min(t.x, min(t.y, t.z))));
+        let w = smoothstep(0.0, 1.0, fade) * (1.0 - out.acc);
+        let dir = mix(boxed, rl, rough);
+        out.c += w * textureSampleLevel(ecube, sky_s, dir, i32(hi.w), lod).rgb;
+        out.norm += w * dot(vec4<f32>(n, 1.0), emaps[k * 5u + 4u]);
+        out.acc += w;
+        if (out.acc > 0.99) { break; }
+    }
+    return out;
+}
 fn vertex(p: vec3<f32>, n: vec3<f32>, t: vec4<f32>, uv: vec2<f32>, c: vec4<f32>, lm: vec2<f32>,
           probe: vec3<f32>, uv1: vec2<f32>) -> VO {
     var o: VO;
@@ -1606,19 +1677,31 @@ fn lm_eval(dc: vec3<f32>, u: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
 // specular irradiance scaled to the diffuse's brightness, with specular occlusion.
 // shortcut: Karis' analytic fit stands in for g_tBRDFLookup, and the specular-to-diffuse
 // brightness ratio is capped at 1 (the game's cap, max(rough * a + b, 1), is a per-view constant).
-fn env_light(albedo: vec3<f32>, metal: f32, f0: vec3<f32>, nv0: f32, rough: f32,
-             irr: vec3<f32>, sirr: vec3<f32>, ssao: f32) -> vec3<f32> {
-    let nv = saturate(nv0);
-    let r = rough * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
-    let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
-    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
-    let fe = f0 * ab.x + ab.y;
-    let e1 = 1.0 - (ab.x + ab.y);
+// The deferred shader's g_tBRDFLookup (textures/dev/brdf_lut, layer 1) at (roughness, sqrt(1 -
+// n.v)), texel centres 1/128 in: the split-sum terms at f0 0 (x) and 1 (y), and the multiple
+// scattering built from them.
+@group(0) @binding(24) var brdf_t: texture_2d<f32>;
+struct Brdf { fe: vec3<f32>, ms: vec3<f32> }
+fn env_brdf(f0: vec3<f32>, nv: f32, rough: f32) -> Brdf {
+    let uv = vec2<f32>(max(rough, 0.05), sqrt(1.0 - saturate(nv))) * 0.984375 + 0.0078125;
+    let l = textureSampleLevel(brdf_t, sky_s, uv, 0.0).xy;
+    let fe = mix(vec3<f32>(l.x), vec3<f32>(l.y), f0);
+    let e1 = 1.0 - l.y;
     let t = f0 + (1.0 - f0) / 21.0;
-    let ms = fe * t / (1.0 - t * e1) * e1;
+    return Brdf(fe, fe * t / (1.0 - t * e1) * e1);
+}
+fn env_light(albedo: vec3<f32>, metal: f32, f0: vec3<f32>, nv0: f32, rough: f32,
+             irr: vec3<f32>, sirr: vec3<f32>, slum: f32, ssao: f32) -> vec3<f32> {
+    let nv = saturate(nv0);
+    let b = env_brdf(f0, nv, rough);
+    let fe = b.fe;
+    let ms = b.ms;
     let diff = irr * (1.0 - (fe + ms)) * multi_bounce(albedo, ssao) * albedo * (1.0 - metal);
     let lum = vec3<f32>(0.2125, 0.7154, 0.0721);
-    let ratio = min(dot(irr, lum) / max(dot(sirr, lum), 1e-5), 1.0);
+    // The specular normalized to the baked diffuse, never brightened: the deferred shader caps
+    // the ratio at max(rough * m0.x + m0.y, 1), m0 from lb_cubemap_normalization_max and
+    // _roughness_begin, which citadel's gameinfo.gi sets to 0 ("Disable Cubemap Brightening").
+    let ratio = min(dot(irr, lum) / max(slum, 1e-5), 1.0);
     let occ = saturate((pow(nv + ssao, rough * rough) - 1.0) + ssao);
     return diff + (fe * sirr * ratio + ms * irr) * occ;
 }
@@ -1865,7 +1948,20 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         // Specular: the same lightmap toward the reflection, bent to the normal as roughness grows.
         let k = saturate(1.0 - rough * rough);
         let rn = normalize(mix(n, reflect(-v, n), k * (sqrt(k) + rough * rough)));
-        col = env_light(dal, metal, f0, dot(n, v), rough, irr, lm_eval(dc, u, rn), ssao) * g.sun.w;
+        // The env cubemaps, mixed with the lightmap toward the reflection by
+        // mix(saturate((rough - lo) / (hi - lo)), 0, metal), (lo, hi) r_environment_map_roughness_range,
+        // which citadel's gameinfo.gi sets to (0.001, 0.001), hi nudged just above lo (client.dll):
+        // every roughness (>= 0.05 here) takes the lightmap, so only metalness brings in the cubes.
+        let sl = lm_eval(dc, u, rn);
+        let lum = vec3<f32>(0.2125, 0.7154, 0.0721);
+        let rr = max(rough, 0.05);
+        let ev = env_spec(i.w, n, rn, rr);
+        let km = 1.0 - metal;
+        // shortcut: what no env map covers takes the lightmap here; the game fills it with the
+        // view's ambient SH (PerViewLightingConstantBufferGpu m1, m2), not read yet.
+        let sc = mix(ev.c + sl * (1.0 - ev.acc), sl, km);
+        let sn = mix(ev.norm + dot(sl, lum) * (1.0 - ev.acc), dot(sl, lum), km);
+        col = env_light(dal, metal, f0, dot(n, v), rough, irr, sc, sn, ssao) * g.sun.w;
         // S2FM_DEBUG=irr: the lightmap irradiance on white.
         if (g.vig.w > 2.5 && g.vig.w < 3.5) { return vec4<f32>(irr * g.sun.w, 1.0); }
     } else if (i.probe.x >= 0.0) {
@@ -1873,7 +1969,14 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         // samples them; the vertex's (sampled at load) where no volume holds the pixel.
         let pp = probe_irr(i.w, n);
         let irr = select(i.probe, pp.rgb, pp.w >= 0.0) * ao;
-        col = env_light(dal, metal, f0, dot(n, v), rough, irr, irr, ssao) * g.sun.w;
+        // Specular from the env cubemaps alone (no lightmap to mix in).
+        let k = saturate(1.0 - rough * rough);
+        let rn = normalize(mix(n, reflect(-v, n), k * (sqrt(k) + rough * rough)));
+        let ev = env_spec(i.w, n, rn, max(rough, 0.05));
+        let lum = vec3<f32>(0.2125, 0.7154, 0.0721);
+        let sc = ev.c + irr * (1.0 - ev.acc);
+        let sn = ev.norm + dot(irr, lum) * (1.0 - ev.acc);
+        col = env_light(dal, metal, f0, dot(n, v), rough, irr, sc, sn, ssao) * g.sun.w;
     } else {
         // Outside every probe volume: sky from above, a darker bounce from below. The map's
         // light_environment adds no live light (brightness 0), so there is no sun term.
@@ -1907,13 +2010,8 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     // g_flCloakBlurAmount, ~0.003); draw them with a frame copy if glass looks too sharp.
     if (GLASS == 1u) {
         let nv = saturate(dot(n, v));
-        let r = rough * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
-        let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
-        let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
-        let fe = f0 * ab.x + ab.y;
-        let e1 = 1.0 - (ab.x + ab.y);
-        let t = f0 + (1.0 - f0) / 21.0;
-        let e = 1.0 - (fe + fe * t / (1.0 - t * e1) * e1);
+        let b = env_brdf(f0, nv, rough);
+        let e = 1.0 - (b.fe + b.ms);
         let tint = min(vec3<f32>(1.0), pow(max(vec3<f32>(0.01), base.rgb), vec3<f32>(1.0 / max(0.01, nv))));
         return vec4<f32>((1.0 - metal) * e * tint, 0.0);
     }
@@ -2461,6 +2559,21 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         &assets.join("deadlock/maps").join(name),
         &points,
     )?;
+    let map_dir = assets.join("deadlock/maps").join(name);
+    let env = crate::cubemaps::load(&map_dir.join("cubemaps/env_cubemap_array.vtex_c")).ok();
+    let mut env_table = match (
+        &env,
+        std::fs::read_to_string(map_dir.join("default_ents.vents")),
+    ) {
+        (Some(c), Ok(t)) => crate::cubemaps::table(&t, c),
+        _ => Vec::new(),
+    };
+    if env_table.is_empty() {
+        // One map holding nothing (mins > maxs).
+        env_table = vec![0.0; crate::cubemaps::STRIDE];
+        env_table[4..7].copy_from_slice(&[1.0; 3]);
+        env_table[8..11].copy_from_slice(&[-1.0; 3]);
+    }
     let loaded = clock.elapsed();
 
     let gpu = gpu()?;
@@ -2530,6 +2643,18 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             storage(8, vf),
             storage(20, wgpu::ShaderStages::FRAGMENT),
             storage(21, wgpu::ShaderStages::FRAGMENT),
+            storage(22, wgpu::ShaderStages::FRAGMENT),
+            tex_entry(24, true),
+            wgpu::BindGroupLayoutEntry {
+                binding: 23,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::CubeArray,
+                    multisampled: false,
+                },
+                count: None,
+            },
             wgpu::BindGroupLayoutEntry {
                 binding: 9,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -2742,6 +2867,75 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         })
     };
     let probe_vols = storage_init(bytes(&probe_table));
+    let env_maps = storage_init(bytes(&env_table));
+    // The env cube array, every prefiltered mip (one black cube without it).
+    let (env_size, env_mips, env_layers) = env
+        .as_ref()
+        .map_or((4, 1, 1), |c| (c.size, c.mips, c.layers));
+    let env_tex = d.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: env_size,
+            height: env_size,
+            depth_or_array_layers: env_layers * 6,
+        },
+        mip_level_count: env_mips,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bc6hRgbUfloat,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for m in 0..env_mips {
+        let w = (env_size >> m).max(4);
+        let blocks = w / 4;
+        let zero = vec![0u8; (blocks * blocks * 16 * 6) as usize];
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &env_tex,
+                mip_level: m,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            env.as_ref().map_or(&zero[..], |c| &c.data[c.mip(m)]),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(blocks * 16),
+                rows_per_image: Some(blocks),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: w,
+                depth_or_array_layers: env_layers * 6,
+            },
+        );
+    }
+    drop(env);
+    let lut = brdf_lut(&assets.join("deadlock/textures/dev/brdf_lut_z001.exr"));
+    let brdf_tex = d.create_texture_with_data(
+        &gpu.queue,
+        &wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: BRDF_LUT,
+                height: BRDF_LUT,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        bytes(&lut),
+    );
+    let brdf_view = brdf_tex.create_view(&Default::default());
+    let env_view = env_tex.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::CubeArray),
+        ..Default::default()
+    });
     let probe_texels = storage_init(bytes(&probe_data));
     let cubes_buf = d.create_buffer(&wgpu::BufferDescriptor {
         label: None,
@@ -2854,6 +3048,18 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             wgpu::BindGroupEntry {
                 binding: 21,
                 resource: probe_texels.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 22,
+                resource: env_maps.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 23,
+                resource: wgpu::BindingResource::TextureView(&env_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 24,
+                resource: wgpu::BindingResource::TextureView(&brdf_view),
             },
         ],
     });

@@ -2,6 +2,8 @@
 #[cfg(feature = "render")]
 pub mod actors;
 pub mod bake;
+#[cfg(feature = "render")]
+pub mod cubemaps;
 pub mod dmx;
 #[cfg(feature = "render")]
 pub mod effects;
