@@ -188,9 +188,163 @@ pub struct Decal {
     pub tex: u32,
 }
 
+/// A vpcf curve key (m_spline): x, y, incoming slope, outgoing slope.
+type Key = [f32; 4];
+
+/// A vpcf curve at `x`: cubic Hermite between its keys, flat past its ends.
+fn curve(keys: &[Key], x: f32) -> f32 {
+    let (first, last) = (keys[0], keys[keys.len() - 1]);
+    if x <= first[0] {
+        return first[1];
+    }
+    if x >= last[0] {
+        return last[1];
+    }
+    let i = keys.windows(2).position(|w| x < w[1][0]).unwrap_or(0);
+    let ([x0, y0, _, m0], [x1, y1, m1, _]) = (keys[i], keys[i + 1]);
+    let h = x1 - x0;
+    let u = (x - x0) / h;
+    let (u2, u3) = (u * u, u * u * u);
+    (2.0 * u3 - 3.0 * u2 + 1.0) * y0
+        + (u3 - 2.0 * u2 + u) * h * m0
+        + (3.0 * u2 - 2.0 * u3) * y1
+        + (u3 - u2) * h * m1
+}
+
+/// An aura's light shaft, a C_OP_RenderRopes child (additive, self-lit): 16 particles emitted
+/// at once on a straight path from control point 0 to `height` above it (C_INIT_
+/// CreateSequentialPathV2 over 20 steps), radius `radius` times `along_radius` (by particle
+/// number i normalized as i / (`max` - 1)) times `age_radius` (by collection age), alpha
+/// `along_alpha` times `age_alpha`, colour the system's m_ConstantColor times `overbright`.
+struct Rope {
+    height: f32,
+    radius: f32,
+    max: f32,
+    colour: [f32; 3],
+    overbright: f32,
+    /// m_flStartFadeSize, m_flEndFadeSize (m_bEnableFadingAndClamping).
+    fade: [f32; 2],
+    along_alpha: &'static [Key],
+    along_radius: &'static [Key],
+    age_alpha: &'static [Key],
+    age_radius: &'static [Key],
+}
+
+const ALONG_RADIUS: &[Key] = &[
+    [0.0, 1.0, 0.0, 0.0],
+    [0.060752, 1.0, -0.321307, -0.321307],
+    [0.622707, 0.79992, -0.428087, -0.428087],
+    [1.0, 0.59792, -0.535393, -0.535393],
+];
+
+/// ratking_standard_bearer_aura_beam.vpcf.
+const BEAM: Rope = Rope {
+    height: 500.0,
+    radius: 100.0,
+    // Its m_nMaxParticles is 32, but the plate's shaft peaks where i / 15 puts it (the 16
+    // emitted), not i / 31.
+    max: 16.0,
+    colour: [235.0, 219.0, 196.0],
+    overbright: 1.0,
+    fade: [0.3, 0.5],
+    along_alpha: &[
+        [0.062055, 0.0, 0.0, 0.0],
+        [0.234454, 0.3132, 2.923401, 2.923401],
+        [0.404122, 1.0, -0.326544, -0.326544],
+        [0.673966, 0.16968, -1.678197, -1.678197],
+        [1.0, 0.0, 0.0, 0.0],
+    ],
+    along_radius: ALONG_RADIUS,
+    age_alpha: &[
+        [0.0, 0.0, 0.0, 0.0],
+        [0.465534, 0.15352, 0.700087, 0.700087],
+        [0.966737, 0.6768, 0.935633, 0.935633],
+        [1.370248, 1.0, 0.60608, 0.60608],
+        [1.5, 1.0, 0.0, 0.0],
+    ],
+    age_radius: &[
+        [0.0, 0.0, 1.714462, 1.714462],
+        [0.26392, 0.45248, 0.853681, 0.853681],
+        [1.050603, 0.89688, 0.347992, 0.347992],
+        [1.837287, 1.0, 0.108617, 0.108617],
+        [2.0, 1.0, 0.0, 0.0],
+    ],
+};
+
+/// ratking_standard_bearer_exploded_aura_rays.vpcf.
+const RAYS: Rope = Rope {
+    height: 800.0,
+    radius: 200.0,
+    max: 16.0,
+    colour: [229.0, 208.0, 160.0],
+    overbright: 1.5,
+    fade: [0.4, 0.7],
+    along_alpha: &[
+        [0.0, 0.0, 17.590769, 17.590769],
+        [0.056848, 1.0, 2.856, 2.856],
+        [0.288571, 0.82416, -1.34548, -1.34548],
+        [0.673966, 0.16968, -1.158458, -1.158458],
+        [1.0, 0.0, 0.0, 0.0],
+    ],
+    along_radius: ALONG_RADIUS,
+    age_alpha: &[
+        [0.0, 0.0, 5.513454, 5.513454],
+        [0.083534, 0.46056, 2.394239, 2.394239],
+        [0.417669, 1.0, 0.818849, 0.818849],
+        [0.742312, 1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0, 0.0],
+    ],
+    age_radius: &[
+        [0.0, 0.0, 3.428925, 3.428925],
+        [0.13196, 0.45248, 1.707362, 1.707362],
+        [0.525301, 0.89688, 0.695985, 0.695985],
+        [0.918643, 1.0, 0.217233, 0.217233],
+        [1.0, 1.0, 0.0, 0.0],
+    ],
+};
+
+impl Rope {
+    /// The rope as strips (shape 6) over `p0` at collection age `age` (s): its particles'
+    /// radius and alpha straight-lined between them, four strips a span.
+    /// shortcut: no noise or UV-distortion textures or depth feathering;
+    /// particle number normalization and path steps (i / 19) fitted to the plate, not read
+    /// from particles.dll.
+    fn strips(&self, p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
+        let (ka, kr) = (curve(self.age_alpha, age), curve(self.age_radius, age));
+        let c = self
+            .colour
+            .map(|c| crate::vmat::srgb_to_linear(c / 255.0) * self.overbright);
+        let pts: Vec<[f32; 3]> = (0..16)
+            .map(|i| {
+                let x = i as f32 / (self.max - 1.0);
+                [
+                    self.height * i as f32 / 19.0,
+                    self.radius * curve(self.along_radius, x) * kr,
+                    curve(self.along_alpha, x) * ka,
+                ]
+            })
+            .collect();
+        for w in pts.windows(2) {
+            for s in 0..4 {
+                let f = (s as f32 + 0.5) / 4.0;
+                let [z, r, a] = [0, 1, 2].map(|k| w[0][k] + (w[1][k] - w[0][k]) * f);
+                let half = (w[1][0] - w[0][0]) / 8.0;
+                out.push(Sprite {
+                    pos: [p0[0], p0[1], p0[2] + z],
+                    size: r,
+                    colour: [c[0] * a, c[1] * a, c[2] * a, 6.0],
+                    axis: [self.fade[0], self.fade[1], 0.0, half],
+                });
+            }
+        }
+    }
+}
+
 /// One sprite: centre (inches), size (inches), colour (linear HDR, a = shape: 0 soft disc,
-/// 1 streak along `axis`, 2 ring on the ground, 3 dark ground mark, 4 glowing square card),
-/// axis (xyz; w: a streak's half length, a mark's opacity).
+/// 1 streak along `axis`, 2 ring on the ground, 3 dark ground mark, 4 glowing square card,
+/// 6 an upright rope strip: half length `axis.w`, half width `size`, fading out as its
+/// width on screen goes from `axis.x` to `axis.y` of the screen's height), axis (xyz; w: a streak's half
+/// length, a mark's opacity).
 #[derive(Clone, Copy, Debug)]
 pub struct Sprite {
     pub pos: [f32; 3],
@@ -384,13 +538,19 @@ impl System {
                             axis: [0.0, 0.0, 0.0, 0.65],
                         });
                     }
-                    let beam = 900.0;
-                    out.push(Sprite {
-                        pos: f([p0[0], p0[1], p0[2] + beam]),
-                        size: 45.0,
-                        colour: [0.3 * k, 0.26 * k, 0.2 * k, 1.0],
-                        axis: [0.0, 0.0, 1.0, beam as f32],
-                    });
+                    if self.file.ends_with(BANNER_AURA) {
+                        BEAM.strips(f(p0), age as f32, out);
+                    } else if self.file.ends_with(EXPLODED_AURA) {
+                        RAYS.strips(f(p0), age as f32, out);
+                    } else {
+                        let beam = 900.0;
+                        out.push(Sprite {
+                            pos: f([p0[0], p0[1], p0[2] + beam]),
+                            size: 45.0,
+                            colour: [0.3 * k, 0.26 * k, 0.2 * k, 1.0],
+                            axis: [0.0, 0.0, 1.0, beam as f32],
+                        });
+                    }
                 }
                 Kind::Projectile => {
                     if stop.is_some_and(|s| t > s) {
@@ -567,6 +727,17 @@ impl System {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn curve_hits_keys_and_holds_ends() {
+        let k = RAYS.along_alpha;
+        assert_eq!(curve(k, -1.0), 0.0);
+        assert_eq!(curve(k, 2.0), 0.0);
+        assert!((curve(k, 0.056848) - 1.0).abs() < 1e-5);
+        assert!((curve(k, 0.288571) - 0.82416).abs() < 1e-5);
+        let m = curve(k, 0.5);
+        assert!(m < 0.82416 && m > 0.16968, "{m}");
+    }
 
     #[test]
     fn effects_are_sorted_by_their_file_name() {

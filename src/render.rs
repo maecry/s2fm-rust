@@ -2309,11 +2309,22 @@ struct SO {
     let q = corners[vi];
     let e = normalize(g.eye.xyz - p);
     var w: vec3<f32>;
+    var fade = 1.0;
     if (c.a < 0.5 || (c.a > 3.5 && c.a < 4.5)) {
         var r = cross(e, vec3<f32>(0.0, 0.0, 1.0));
         if (length(r) < 1e-4) { r = vec3<f32>(1.0, 0.0, 0.0); }
         r = normalize(r);
         w = p + (r * q.x + cross(r, e) * q.y) * size;
+    } else if (c.a > 5.5) {
+        // An upright rope strip facing the camera, no end caps, fading out as its width on
+        // screen (a fraction of the screen's height) grows from axis.x to axis.y.
+        // shortcut: the width measured at the strip's centre, straight up the view.
+        let side = normalize(cross(vec3<f32>(0.0, 0.0, 1.0), e));
+        w = p + vec3<f32>(0.0, 0.0, q.x * axis.w) + side * q.y * size;
+        let c0 = vec4<f32>(p, 1.0) * g.clip;
+        let c1 = vec4<f32>(p + cross(side, e) * size, 1.0) * g.clip;
+        let on_screen = abs(c1.y / c1.w - c0.y / c0.w);
+        fade = select(0.0, saturate((axis.y - on_screen) / (axis.y - axis.x)), c0.w > 0.0);
     } else if (c.a < 1.5) {
         var side = cross(axis.xyz, e);
         if (length(side) < 1e-4) { side = cross(axis.xyz, vec3<f32>(0.0, 0.0, 1.0)); }
@@ -2325,11 +2336,22 @@ struct SO {
     var o: SO;
     o.pos = vec4<f32>(w, 1.0) * g.clip;
     o.q = q;
-    o.c = vec4<f32>(c.rgb, c.a);
+    o.c = vec4<f32>(c.rgb * fade, c.a);
     o.dark = axis.w;
     return o;
 }
 @fragment fn fs_sprite(i: SO) -> @location(0) vec4<f32> {
+    if (i.c.a > 5.5) {
+        // A rope strip: across it the ropes' gradient (black, white over 0.25..0.78, black) in
+        // colour times beam_generic_7's alpha (0 at the edges, 1 in the middle), U (0 on the
+        // screen's left) scaled by 0.75 and clamped.
+        // shortcut: no noise_flow_warp UV distortion (it softens the bright right edge).
+        // shortcut: beam_generic_7's alpha taken as smoothstep(1 - |2u - 1|) (within 0.04).
+        let u = (i.q.y * 0.5 + 0.5) * 0.75;
+        let k = saturate(u / 0.25) * saturate((1.0 - u) / 0.22)
+            * smoothstep(0.0, 1.0, 1.0 - abs(2.0 * u - 1.0));
+        return vec4<f32>(i.c.rgb * k, 0.0);
+    }
     if (i.c.a > 4.5) {
         // A puddle: a disc with a wavy edge.
         let a = atan2(i.q.y, i.q.x);
