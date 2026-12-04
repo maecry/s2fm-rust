@@ -29,11 +29,12 @@ enum Alpha {
 struct Material {
     name: String,
     /// base colour, normal, ORM, emissive image files.
-    /// Windows: layer 3 (`<vmat>.layer3`) and layer 2 (`<vmat>.layer2`) in base and emissive.
+    /// Windows: layers 1, 3 and 2 (`<vmat>.layerN`) in base, ORM and emissive.
     images: [Option<PathBuf>; 4],
-    /// base colour factor, emissive factor (w unused), (metallic, roughness, alpha cutoff, unlit),
-    /// window (1 = window, layer 2 on uv1, layer 3 on uv1, layer 3 vertex colour strength).
-    params: [[f32; 4]; 4],
+    /// base colour factor, emissive factor (w = 1: emissive image is a self-illum mask), (metallic, roughness, alpha cutoff, unlit),
+    /// window (1 = window, layer 2 on uv1, layer 3 on uv1, layer 3 vertex colour strength),
+    /// window layer 3 glow (w: layer 2 vertex colour strength).
+    params: [[f32; 4]; 5],
     alpha: Alpha,
     two_sided: bool,
 }
@@ -48,6 +49,7 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
         _ => Alpha::Opaque,
     };
     let unlit = m["extensions"].get("KHR_materials_unlit").is_some();
+    let emissive = g.image(file, &m["emissiveTexture"]);
     // Some map overlays export an all-zero tint where the object had none: draw them untinted.
     let mut base: [f32; 4] = std::array::from_fn(|i| f(&pbr["baseColorFactor"], i, 1.0));
     if base[..3] == [0.0; 3] {
@@ -59,22 +61,35 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
             g.image(file, &pbr["baseColorTexture"]),
             g.image(file, &m["normalTexture"]),
             g.image(file, &pbr["metallicRoughnessTexture"]),
-            g.image(file, &m["emissiveTexture"]),
+            emissive.clone(),
         ],
         params: [
             base,
-            [
-                f(&m["emissiveFactor"], 0, 0.0),
-                f(&m["emissiveFactor"], 1, 0.0),
-                f(&m["emissiveFactor"], 2, 0.0),
-                0.0,
-            ],
+            {
+                // Self-illum (complex/pbr.vfx) glows the albedo through a mask, which is what the
+                // export gives as the emissive texture; scaled by the vmat's g_flSelfIllumScale1
+                // when the export carries it (extras), as 1 otherwise.
+                let mask = emissive
+                    .as_ref()
+                    .is_some_and(|p| p.to_string_lossy().contains("selfillummask"));
+                let scale = num(
+                    &m["extras"]["vmat"]["FloatParams"]["g_flSelfIllumScale1"],
+                    1.0,
+                );
+                [
+                    f(&m["emissiveFactor"], 0, 0.0) * scale,
+                    f(&m["emissiveFactor"], 1, 0.0) * scale,
+                    f(&m["emissiveFactor"], 2, 0.0) * scale,
+                    if mask { 1.0 } else { 0.0 },
+                ]
+            },
             [
                 num(&pbr["metallicFactor"], 1.0),
                 num(&pbr["roughnessFactor"], 1.0),
                 num(&m["alphaCutoff"], 0.5),
                 if unlit { 1.0 } else { 0.0 },
             ],
+            [0.0; 4],
             [0.0; 4],
         ],
         alpha,
@@ -87,12 +102,80 @@ fn material(g: &Gltf, file: &Path, m: &Json) -> Material {
 struct Mesh {
     verts: Vec<f32>,
     indices: Vec<u32>,
-    draws: Vec<(usize, u32, u32, [f32; 3])>,
+    /// (material, first index, count, centre, most pixels across it is in any frame)
+    draws: Vec<(usize, u32, u32, [f32; 3], f32)>,
 }
 
-/// Loads every primitive of `path`, adding its materials to `mats`.
-fn load_file(path: &Path, mats: &mut Vec<Material>) -> Result<Mesh, String> {
-    let g = Gltf::load(path)?;
+/// glTF meters (y, z, x) -> Source inches (x, y, z): a rotation, so winding and tangent
+/// handedness are kept.
+fn source(w: [f64; 3]) -> [f32; 3] {
+    [w[2] / 0.0254, w[0] / 0.0254, w[1] / 0.0254].map(|c| c as f32)
+}
+
+/// Loads the primitives of `path` that `keep(node name, lo, hi)` gives a screen size (world
+/// bounds in Source inches), adding the file's materials to `mats`. Only their bytes are read from disk.
+fn load_file(
+    path: &Path,
+    mats: &mut Vec<Material>,
+    keep: &impl Fn(&str, [f32; 3], [f32; 3]) -> Option<f32>,
+) -> Result<Mesh, String> {
+    let mut g = Gltf::open(path)?;
+    let mut nodes = Vec::new();
+    for (ni, mi, m) in gltf::mesh_nodes(&g.json) {
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for p in g.json["meshes"][mi]["primitives"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let a = &g.json["accessors"]
+                [p["attributes"]["POSITION"].as_u64().unwrap_or(u64::MAX) as usize];
+            let (Some(a0), Some(a1)) = (a["min"].as_array(), a["max"].as_array()) else {
+                continue;
+            };
+            let b = |v: &Vec<Json>, k: usize| v.get(k).and_then(Json::as_f64).unwrap_or(0.0);
+            for c in 0..8 {
+                let x = [0, 1, 2].map(|k| if c >> k & 1 == 0 { b(a0, k) } else { b(a1, k) });
+                let w: [f64; 3] = std::array::from_fn(|r| {
+                    m[r] * x[0] + m[4 + r] * x[1] + m[8 + r] * x[2] + m[12 + r]
+                });
+                let p = source(w);
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+        }
+        let name = g.json["nodes"][ni]["name"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        // A coarse test first: these bounds cover the whole vertex buffer a fragment shares.
+        if lo[0] <= hi[0] && keep(&name, lo, hi).is_some() {
+            nodes.push((mi, m, name));
+        }
+    }
+    let accessors: Vec<usize> = nodes
+        .iter()
+        .flat_map(|(mi, _, _)| {
+            g.json["meshes"][*mi]["primitives"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .flat_map(|p| {
+            let mut a: Vec<u64> = p["attributes"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(_, v)| v.as_u64())
+                .collect();
+            a.extend(p["indices"].as_u64());
+            a
+        })
+        .map(|a| a as usize)
+        .collect();
+    g.fetch(accessors)?;
     let j = &g.json;
     let first_mat = mats.len();
     for m in j["materials"].as_array().into_iter().flatten() {
@@ -101,7 +184,17 @@ fn load_file(path: &Path, mats: &mut Vec<Material>) -> Result<Mesh, String> {
     let fallback = mats.len();
     mats.push(material(&g, path, &Json::Null));
     let mut mesh = Mesh::default();
-    for (mi, m) in gltf::mesh_nodes(j) {
+    // Fragments of a merged map mesh share one vertex buffer: decode each accessor once.
+    type Acc = std::rc::Rc<(Vec<f64>, usize)>;
+    let mut cache: HashMap<u64, Option<Acc>> = HashMap::new();
+    let mut read = |a: Option<u64>| -> Option<Acc> {
+        let a = a?;
+        cache
+            .entry(a)
+            .or_insert_with(|| g.read(a as usize).map(std::rc::Rc::new))
+            .clone()
+    };
+    for (mi, m, name) in nodes {
         for p in j["meshes"][mi]["primitives"]
             .as_array()
             .into_iter()
@@ -110,12 +203,8 @@ fn load_file(path: &Path, mats: &mut Vec<Material>) -> Result<Mesh, String> {
             if p["mode"].as_u64().unwrap_or(4) != 4 {
                 continue;
             }
-            let attr = |name: &str| {
-                p["attributes"][name]
-                    .as_u64()
-                    .and_then(|a| g.read(a as usize))
-            };
-            let Some((pos, 3)) = attr("POSITION") else {
+            let mut attr = |name: &str| read(p["attributes"][name].as_u64());
+            let Some(pos) = attr("POSITION").filter(|a| a.1 == 3) else {
                 continue;
             };
             let (nrm, tan, uv, col) = (
@@ -128,10 +217,10 @@ fn load_file(path: &Path, mats: &mut Vec<Material>) -> Result<Mesh, String> {
             // order). shortcut: guessed as the last of TEXCOORD_1/2 that stays inside the atlas;
             // read the material's vertex shader inputs if surfaces come out lit wrongly.
             let uv1 = attr("TEXCOORD_1");
-            let lm = ["TEXCOORD_2", "TEXCOORD_1"]
-                .iter()
-                .filter_map(|k| attr(k))
-                .find(|(u, n)| *n == 2 && u.iter().all(|x| (-1e-4..=1.0001).contains(x)));
+            let lm = [attr("TEXCOORD_2"), uv1.clone()]
+                .into_iter()
+                .flatten()
+                .find(|a| a.1 == 2 && a.0.iter().all(|x| (-1e-4..=1.0001).contains(x)));
             let tp = |x: f64, y: f64, z: f64, w: f64| {
                 [
                     m[0] * x + m[4] * y + m[8] * z + m[12] * w,
@@ -139,67 +228,82 @@ fn load_file(path: &Path, mats: &mut Vec<Material>) -> Result<Mesh, String> {
                     m[2] * x + m[6] * y + m[10] * z + m[14] * w,
                 ]
             };
-            let first = (mesh.verts.len() / STRIDE) as u32;
-            let count = pos.len() / 3;
+            let count = pos.0.len() / 3;
+            let order: Vec<usize> = match p["indices"].as_u64().and_then(|a| g.read(a as usize)) {
+                Some((idx, 1)) => idx
+                    .into_iter()
+                    .map(|i| i as usize)
+                    .filter(|&i| i < count)
+                    .collect(),
+                _ => (0..count).collect(),
+            };
             let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-            for v in 0..count {
-                let w = tp(pos[v * 3], pos[v * 3 + 1], pos[v * 3 + 2], 1.0);
-                // glTF meters (y, z, x) -> Source inches (x, y, z): a rotation, so winding and
-                // tangent handedness are kept.
-                let p = [w[2] / 0.0254, w[0] / 0.0254, w[1] / 0.0254].map(|c| c as f32);
+            for &v in &order {
+                let p = source(tp(pos.0[v * 3], pos.0[v * 3 + 1], pos.0[v * 3 + 2], 1.0));
                 for k in 0..3 {
                     lo[k] = lo[k].min(p[k]);
                     hi[k] = hi[k].max(p[k]);
                 }
-                let n = match &nrm {
-                    Some((n, 3)) => tp(n[v * 3], n[v * 3 + 1], n[v * 3 + 2], 0.0),
-                    _ => [0.0, 1.0, 0.0],
-                };
-                let (t, tw) = match &tan {
-                    Some((t, 4)) => (tp(t[v * 4], t[v * 4 + 1], t[v * 4 + 2], 0.0), t[v * 4 + 3]),
-                    _ => ([1.0, 0.0, 0.0], 1.0),
-                };
-                let (u, vv) = match &uv {
-                    Some((u, 2)) => (u[v * 2], u[v * 2 + 1]),
-                    _ => (0.0, 0.0),
-                };
-                let c = match &col {
-                    Some((c, k @ (3 | 4))) => [
-                        c[v * k],
-                        c[v * k + 1],
-                        c[v * k + 2],
-                        if *k == 4 { c[v * k + 3] } else { 1.0 },
-                    ],
-                    _ => [1.0; 4],
-                };
-                // Merged map meshes give all-zero colour to parts that had no vertex paint.
-                let c = if c == [0.0; 4] { [1.0; 4] } else { c };
-                mesh.verts.extend(p);
-                mesh.verts
-                    .extend([n[2], n[0], n[1], t[2], t[0], t[1], tw].map(|x| x as f32));
-                mesh.verts.extend([u as f32, vv as f32]);
-                mesh.verts.extend(c.map(|x| x as f32));
-                mesh.verts.extend(match &lm {
-                    Some((u, _)) => [u[v * 2] as f32, u[v * 2 + 1] as f32],
-                    None => [-1.0, -1.0],
-                });
-                mesh.verts.extend([-1.0, 0.0, 0.0]);
-                mesh.verts.extend(match &uv1 {
-                    Some((u, 2)) => [u[v * 2] as f32, u[v * 2 + 1] as f32],
-                    _ => [0.0, 0.0],
-                });
             }
+            let Some(size) = keep(&name, lo, hi).filter(|_| lo[0] <= hi[0]) else {
+                continue;
+            };
+            // Only the vertices this primitive's triangles use, in first-use order.
+            let mut remap = vec![u32::MAX; count];
             let start = mesh.indices.len() as u32;
-            match p["indices"].as_u64().and_then(|a| g.read(a as usize)) {
-                Some((idx, 1)) => mesh.indices.extend(idx.iter().map(|&i| first + i as u32)),
-                _ => mesh.indices.extend(first..first + count as u32),
+            for v in order {
+                if remap[v] == u32::MAX {
+                    remap[v] = (mesh.verts.len() / STRIDE) as u32;
+                    let pos = &pos.0;
+                    let p = source(tp(pos[v * 3], pos[v * 3 + 1], pos[v * 3 + 2], 1.0));
+                    let n = match nrm.as_deref() {
+                        Some((n, 3)) => tp(n[v * 3], n[v * 3 + 1], n[v * 3 + 2], 0.0),
+                        _ => [0.0, 1.0, 0.0],
+                    };
+                    let (t, tw) = match tan.as_deref() {
+                        Some((t, 4)) => {
+                            (tp(t[v * 4], t[v * 4 + 1], t[v * 4 + 2], 0.0), t[v * 4 + 3])
+                        }
+                        _ => ([1.0, 0.0, 0.0], 1.0),
+                    };
+                    let (u, vv) = match uv.as_deref() {
+                        Some((u, 2)) => (u[v * 2], u[v * 2 + 1]),
+                        _ => (0.0, 0.0),
+                    };
+                    let c = match col.as_deref() {
+                        Some((c, k @ (3 | 4))) => [
+                            c[v * k],
+                            c[v * k + 1],
+                            c[v * k + 2],
+                            if *k == 4 { c[v * k + 3] } else { 1.0 },
+                        ],
+                        _ => [1.0; 4],
+                    };
+                    // Merged map meshes give all-zero colour to parts that had no vertex paint.
+                    let c = if c == [0.0; 4] { [1.0; 4] } else { c };
+                    mesh.verts.extend(p);
+                    mesh.verts
+                        .extend([n[2], n[0], n[1], t[2], t[0], t[1], tw].map(|x| x as f32));
+                    mesh.verts.extend([u as f32, vv as f32]);
+                    mesh.verts.extend(c.map(|x| x as f32));
+                    mesh.verts.extend(match lm.as_deref() {
+                        Some((u, _)) => [u[v * 2] as f32, u[v * 2 + 1] as f32],
+                        None => [-1.0, -1.0],
+                    });
+                    mesh.verts.extend([-1.0, 0.0, 0.0]);
+                    mesh.verts.extend(match uv1.as_deref() {
+                        Some((u, 2)) => [u[v * 2] as f32, u[v * 2 + 1] as f32],
+                        _ => [0.0, 0.0],
+                    });
+                }
+                mesh.indices.push(remap[v]);
             }
             let mat = p["material"]
                 .as_u64()
                 .map_or(fallback, |i| first_mat + i as usize);
             let centre = std::array::from_fn(|k| (lo[k] + hi[k]) / 2.0);
             mesh.draws
-                .push((mat, start, mesh.indices.len() as u32 - start, centre));
+                .push((mat, start, mesh.indices.len() as u32 - start, centre, size));
         }
     }
     Ok(mesh)
@@ -298,7 +402,8 @@ fn probe_light(meshes: &mut [Mesh], map_dir: &Path) -> Result<(), String> {
 /// of dl_midtown (gain 6 matched, 3 was too dark); derive it from the shader if another map is off.
 const WINDOW_GLOW: f32 = 6.0;
 
-/// Gives the window materials (decompiled vmats under `dir`) their lit layers; see vmat.rs.
+/// Gives the window materials (vmats decompiled anywhere under the map folder `dir`) their
+/// layers; see vmat.rs.
 fn windows(mats: &mut [Material], dir: &Path) {
     let vmats = crate::vmat::index(dir);
     for m in mats {
@@ -310,15 +415,16 @@ fn windows(mats: &mut [Material], dir: &Path) {
             continue;
         };
         m.images = [
+            Some(p.with_extension("layer1")),
+            None,
             Some(p.with_extension("layer3")),
-            None,
-            None,
             Some(p.with_extension("layer2")),
         ];
         let k = WINDOW_GLOW;
-        m.params[0] = [w.glow3[0] * k, w.glow3[1] * k, w.glow3[2] * k, 1.0];
+        m.params[0] = [1.0; 4];
         m.params[1] = [w.glow2[0] * k, w.glow2[1] * k, w.glow2[2] * k, 0.0];
         m.params[3] = [1.0, w.flags[0], w.flags[1], w.flags[2]];
+        m.params[4] = [w.glow3[0] * k, w.glow3[1] * k, w.glow3[2] * k, w.vcol2];
         m.alpha = Alpha::Opaque;
     }
 }
@@ -326,20 +432,16 @@ fn windows(mats: &mut [Material], dir: &Path) {
 /// RGBA8 mip chain of an image, its largest side at most MAX_TEX.
 type Mips = Vec<(u32, u32, Vec<u8>)>;
 
-fn decode(path: &Path) -> Option<Mips> {
+/// The image at `path`, halved until its largest side is at most `cap`.
+fn decode(path: &Path, cap: u32) -> Option<Mips> {
     let mut img = match path.extension().and_then(|e| e.to_str()) {
-        Some(e @ ("layer2" | "layer3")) => {
-            let vmat = path.with_extension("vmat");
-            // Texture paths in a vmat start at the folder holding `materials/`.
-            let root = vmat
-                .ancestors()
-                .find(|a| a.ends_with("materials"))?
-                .parent()?;
-            crate::vmat::layer(&vmat, root, if e == "layer2" { 2 } else { 3 })?
-        }
+        Some(e @ ("layer1" | "layer2" | "layer3")) => crate::vmat::layer(
+            &path.with_extension("vmat"),
+            e.as_bytes()[5] as u32 - b'0' as u32,
+        )?,
         _ => image::open(path).ok()?.to_rgba8(),
     };
-    while img.width() > MAX_TEX || img.height() > MAX_TEX {
+    while img.width() > cap || img.height() > cap {
         img = half(&img);
     }
     let mut mips = vec![img];
@@ -373,7 +475,7 @@ fn half(img: &image::RgbaImage) -> image::RgbaImage {
 }
 
 /// Decodes every path on all cores.
-fn decode_all(paths: &[PathBuf]) -> HashMap<PathBuf, Option<Mips>> {
+fn decode_all(paths: &[(PathBuf, u32)]) -> HashMap<PathBuf, Option<Mips>> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|sc| {
@@ -383,8 +485,10 @@ fn decode_all(paths: &[PathBuf]) -> HashMap<PathBuf, Option<Mips>> {
                     let mut out = Vec::new();
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(p) = paths.get(i) else { break out };
-                        out.push((p.clone(), decode(p)));
+                        let Some((p, cap)) = paths.get(i) else {
+                            break out;
+                        };
+                        out.push((p.clone(), decode(p, *cap)));
                     }
                 })
             })
@@ -463,6 +567,40 @@ pub fn clip_rows(c: &Cam, aspect: f64) -> [[f32; 4]; 4] {
     ]
 }
 
+/// The five planes (left, right, bottom, top, near) of a camera's clip rows: a point p is
+/// inside when every plane . (p, 1) >= 0. There is no far plane.
+fn frustum(r: &[[f32; 4]; 4]) -> [[f32; 4]; 5] {
+    let c = |s: f32, k: usize| std::array::from_fn(|i| r[3][i] + s * r[k][i]);
+    [c(1.0, 0), c(-1.0, 0), c(1.0, 1), c(-1.0, 1), c(-1.0, 2)]
+}
+
+/// Things never bigger than this on screen (in pixels across) are not loaded.
+/// shortcut: a fixed size; lower it if distant detail is missed in wide shots.
+const MIN_PIXELS: f32 = 1.5;
+
+/// About how many pixels across the box `lo`..`hi` is, seen from `eye` with `px` pixels per
+/// unit of size over distance (infinite from inside it).
+fn pixels(eye: [f32; 3], px: f32, lo: [f32; 3], hi: [f32; 3]) -> f32 {
+    let r = (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f32>().sqrt();
+    let d = (0..3)
+        .map(|k| ((lo[k] + hi[k]) / 2.0 - eye[k]).powi(2))
+        .sum::<f32>()
+        .sqrt();
+    if d <= r / 2.0 {
+        f32::INFINITY
+    } else {
+        r / d * px
+    }
+}
+
+/// Whether the box `lo`..`hi` may be inside the frustum (no plane has it wholly outside).
+fn sees(f: &[[f32; 4]; 5], lo: [f32; 3], hi: [f32; 3]) -> bool {
+    f.iter().all(|p| {
+        let far = |k: usize| if p[k] >= 0.0 { hi[k] } else { lo[k] };
+        p[0] * far(0) + p[1] * far(1) + p[2] * far(2) + p[3] >= 0.0
+    })
+}
+
 const SHADER: &str = r#"
 struct G {
     clip: mat4x4<f32>,      // rows
@@ -476,7 +614,7 @@ struct G {
     curve1: vec4<f32>,
     lm: vec4<f32>,          // atlas uv of the lightmap cut's corner, 1 / its size (0: none)
 };
-struct M { base: vec4<f32>, emissive: vec4<f32>, p: vec4<f32>, win: vec4<f32> };
+struct M { base: vec4<f32>, emissive: vec4<f32>, p: vec4<f32>, win: vec4<f32>, glow3: vec4<f32> };
 @group(0) @binding(0) var<uniform> g: G;
 @group(0) @binding(2) var lm_dc: texture_2d<f32>;
 @group(0) @binding(3) var lm_dir: texture_2d<f32>;
@@ -523,20 +661,18 @@ fn ggx(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32, f0: vec3<f32>) -> v
 }
 
 @fragment fn fs(i: VO, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    if (m.win.x > 0.5) {
-        // Window: the glowing shade (layer 2, alpha = its coverage) over the interior (layer 3).
-        let s2 = textureSample(t_emit, s, select(i.uv, i.uv1, m.win.y > 0.5));
-        let s3 = textureSample(t_base, s, select(i.uv, i.uv1, m.win.z > 0.5)).rgb;
-        let e3 = s3 * m.base.rgb * mix(vec3<f32>(1.0), i.c.rgb, m.win.w);
-        let col = mix(e3, s2.rgb * m.emissive.rgb, s2.a);
-        let fog = clamp((length(g.eye.xyz - i.w) - g.fog_range.x) / (g.fog_range.y - g.fog_range.x), 0.0, 1.0);
-        return vec4<f32>(mix(col, g.fog.rgb, fog), 1.0);
-    }
-    let base = textureSample(t_base, s, i.uv) * m.base * i.c;
+    // Windows (m.win.x = 1): base is layer 1 (alpha = where it covers the window), emissive
+    // the shade (layer 2, alpha = its coverage), ORM the interior light (layer 3, linear).
+    let win = m.win.x > 0.5;
+    let tb = textureSample(t_base, s, i.uv);
+    let base = tb * m.base * i.c;
     if (m.p.z >= 0.0 && base.a < m.p.z) { discard; }
-    let emit = textureSample(t_emit, s, i.uv).rgb * m.emissive.rgb;
+    let es = textureSample(t_emit, s, select(i.uv, i.uv1, m.win.y > 0.5));
+    // emissive.w = 1: the emissive image is a self-illum mask over the albedo.
+    let emit = mix(es.rgb, base.rgb * es.r, m.emissive.w) * m.emissive.rgb;
     if (m.p.w > 0.5) { return vec4<f32>(base.rgb + emit, base.a); }
-    let orm = textureSample(t_orm, s, i.uv);
+    let os = textureSample(t_orm, s, select(i.uv, i.uv1, m.win.z > 0.5));
+    let orm = select(os, vec4<f32>(1.0, 1.0, 0.0, 1.0), win);
     let ao = orm.r;
     let rough = clamp(orm.g * m.p.y, 0.04, 1.0);
     let metal = clamp(orm.b * m.p.x, 0.0, 1.0);
@@ -571,7 +707,20 @@ fn ggx(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32, f0: vec3<f32>) -> v
         let amb = mix(g.sky.rgb * 0.25, g.sky.rgb, n.z * 0.5 + 0.5);
         col = (diffuse + f0 * (1.0 - rough) * 0.5) * amb * ao;
     }
-    col += emit;
+    if (win) {
+        let e3 = os.rgb * m.glow3.rgb * mix(vec3<f32>(1.0), i.c.rgb, m.win.w);
+        var wc = mix(e3, emit * mix(vec3<f32>(1.0), i.c.rgb, m.glow3.w), es.a);
+        // Brightest window light, hue kept (SFM's lit windows never clip to white).
+        wc *= min(1.0, 1.0 / max(max(wc.r, wc.g), max(wc.b, 1e-4)));
+        col = mix(wc, col, tb.a);
+    } else {
+        col += emit;
+    }
+    if (g.fog.w > 1.5) {
+        // S2FM_DEBUG=light: emitted light only, windows red, other emissives green.
+        if (win) { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }
+        return vec4<f32>(0.0, min(max(emit.r, max(emit.g, emit.b)), 1.0), 0.0, 1.0);
+    }
     if (g.fog.w > 0.5) {
         // S2FM_DEBUG=paths: which baked light each surface uses.
         var tint = vec3<f32>(1.0, 0.0, 0.0);
@@ -711,13 +860,29 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
     let clock = Instant::now();
     let tm = timeline::timing(doc)?;
     let ch = Channels::new(doc);
-    let debug = if std::env::var("S2FM_DEBUG").is_ok_and(|v| v == "paths") {
-        1.0f32
-    } else {
-        0.0
+    let debug = match std::env::var("S2FM_DEBUG").as_deref() {
+        Ok("paths") => 1.0f32,
+        Ok("light") => 2.0,
+        _ => 0.0,
     };
     let (w, h) = (tm.width.max(16), tm.height.max(16));
-    let files = gltf::files_for(assets, &tm.map);
+    let name = tm
+        .map
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(".vmap");
+    // The full-map export when there is one (only what the camera sees is read), else the
+    // smaller exports the editor uses.
+    let full = assets
+        .join("deadlock/maps")
+        .join(name)
+        .join(format!("{name}.gltf"));
+    let files = if full.exists() {
+        vec![full]
+    } else {
+        gltf::files_for(assets, &tm.map)
+    };
     if files.is_empty() {
         return Err(format!(
             "no glTF export of {} under {}",
@@ -725,29 +890,60 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             assets.display()
         ));
     }
-    let name = tm
-        .map
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches(".vmap");
     let look = look(&assets.join("deadlock/maps").join(name).join("lights.json"));
 
+    let frusta = (0..tm.count)
+        .map(|k| {
+            let cam = timeline::camera(doc, &ch, tm.start + k as f64 / tm.fps)?;
+            // Pixels per unit of size over distance.
+            let px = w as f64 / 2.0 / (cam.hfov.to_radians() / 2.0).tan();
+            let eye = cam.position.map(|x| x as f32);
+            Ok((
+                frustum(&clip_rows(&cam, w as f64 / h as f64)),
+                eye,
+                px as f32,
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    // Tool and sky-shell geometry the game does not draw (as tools/deadlock/skyline.py skips),
+    // and the lanes' funnel clouds, which wrap the whole map.
+    const SKIP: [&str; 5] = [
+        "mt_cosmic_veil",
+        "mt_black",
+        "skybox",
+        "physics",
+        "sky_funnelcloud",
+    ];
+    let keep = |node: &str, lo: [f32; 3], hi: [f32; 3]| {
+        if SKIP.iter().any(|s| node.contains(s)) {
+            return None;
+        }
+        let size = frusta
+            .iter()
+            .filter(|(f, _, _)| sees(f, lo, hi))
+            .map(|(_, eye, px)| pixels(*eye, *px, lo, hi))
+            .fold(0.0, f32::max);
+        (size >= MIN_PIXELS).then_some(size)
+    };
     let mut mats = Vec::new();
     let mut meshes = files
         .iter()
-        .map(|f| load_file(f, &mut mats))
+        .map(|f| load_file(f, &mut mats, &keep))
         .collect::<Result<Vec<_>, _>>()?;
-    windows(
-        &mut mats,
-        &assets.join("deadlock/maps").join(name).join("materials"),
-    );
-    let mut paths: Vec<PathBuf> = mats
-        .iter()
-        .flat_map(|m| m.images.iter().flatten().cloned())
-        .collect();
-    paths.sort();
-    paths.dedup();
+    windows(&mut mats, &assets.join("deadlock/maps").join(name));
+    // Each image no larger than the most screen its surfaces ever cover (between 256 and
+    // MAX_TEX), so far-off materials do not fill GPU memory.
+    let mut caps: HashMap<PathBuf, u32> = HashMap::new();
+    for d in meshes.iter().flat_map(|m| &m.draws) {
+        let cap = (d.4.min(MAX_TEX as f32) as u32)
+            .next_power_of_two()
+            .clamp(256, MAX_TEX);
+        for p in mats[d.0].images.iter().flatten() {
+            let c = caps.entry(p.clone()).or_default();
+            *c = (*c).max(cap);
+        }
+    }
+    let paths: Vec<(PathBuf, u32)> = caps.into_iter().collect();
     let images = decode_all(&paths);
     // The atlas area this export's surfaces use, so the 8192^2 lightmap need not all be uploaded.
     let mut rect = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
@@ -1224,7 +1420,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                     }
                     order.sort_by(|a, b| a.2.total_cmp(&b.2));
                     for (mi, di, _) in order {
-                        let (mat, first, count, _) = meshes[mi].draws[di];
+                        let (mat, first, count, _, _) = meshes[mi].draws[di];
                         let m = &mats[mat];
                         pass.set_pipeline(&pipes[&(m.alpha as u8, m.two_sided)]);
                         pass.set_bind_group(1, &binds[mat], &[]);
@@ -1318,6 +1514,35 @@ const BAKED: f32 = 1.0;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn frustum_keeps_what_is_ahead() {
+        let cam = super::Cam {
+            position: [0.0; 3],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            hfov: 90.0,
+        };
+        let f = super::frustum(&super::clip_rows(&cam, 16.0 / 9.0));
+        assert!(super::sees(&f, [100.0, -10.0, -10.0], [120.0, 10.0, 10.0]));
+        assert!(super::sees(&f, [1e5, 0.0, 0.0], [1e5 + 1.0, 1.0, 1.0]));
+        assert!(!super::sees(
+            &f,
+            [-120.0, -10.0, -10.0],
+            [-100.0, 10.0, 10.0]
+        ));
+        assert!(!super::sees(
+            &f,
+            [100.0, 300.0, -10.0],
+            [120.0, 320.0, 10.0]
+        ));
+        // A 10-inch box 1000 inches away is about 960 * 17 / 1000 = 16 pixels across at 90 degrees.
+        let px = super::pixels([0.0; 3], 960.0, [995.0, -5.0, -5.0], [1005.0, 5.0, 5.0]);
+        assert!((px - 16.6).abs() < 0.2, "{px}");
+        assert_eq!(
+            super::pixels([0.0; 3], 960.0, [-5.0; 3], [5.0; 3]),
+            f32::INFINITY
+        );
+    }
+
     #[test]
     fn camera_looks_down_plus_x() {
         let cam = crate::timeline::Cam {

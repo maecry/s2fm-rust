@@ -87,8 +87,8 @@ pub fn local(node: &Json) -> [f64; 16] {
     ]
 }
 
-/// Every mesh node of the default scene with its world matrix, parents first.
-pub fn mesh_nodes(json: &Json) -> Vec<(usize, [f64; 16])> {
+/// Every mesh node of the default scene (node, mesh, world matrix), parents first.
+pub fn mesh_nodes(json: &Json) -> Vec<(usize, usize, [f64; 16])> {
     let ident = local(&Json::Null);
     let mut stack: Vec<(usize, [f64; 16])> = json["scenes"]
         [json["scene"].as_u64().unwrap_or(0) as usize]["nodes"]
@@ -107,7 +107,7 @@ pub fn mesh_nodes(json: &Json) -> Vec<(usize, [f64; 16])> {
             }
         }
         if let Some(mi) = node["mesh"].as_u64() {
-            out.push((mi as usize, m));
+            out.push((ni, mi as usize, m));
         }
     }
     out
@@ -116,23 +116,76 @@ pub fn mesh_nodes(json: &Json) -> Vec<(usize, [f64; 16])> {
 pub struct Gltf {
     pub json: Json,
     pub buffers: Vec<Vec<u8>>,
+    path: PathBuf,
+    /// Buffer views read one by one (`fetch`), for files too big to read whole.
+    views: std::collections::HashMap<usize, Vec<u8>>,
 }
 
 impl Gltf {
-    /// A `.gltf` with its external `.bin` buffers.
-    pub fn load(path: &Path) -> Result<Gltf, String> {
+    /// A `.gltf` without its buffers: `fetch` the accessors you need.
+    pub fn open(path: &Path) -> Result<Gltf, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let json: Json =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut buffers = Vec::new();
-        for b in json["buffers"].as_array().into_iter().flatten() {
+        Ok(Gltf {
+            json,
+            buffers: Vec::new(),
+            path: path.to_path_buf(),
+            views: Default::default(),
+        })
+    }
+
+    /// A `.gltf` with its external `.bin` buffers.
+    pub fn load(path: &Path) -> Result<Gltf, String> {
+        let mut g = Gltf::open(path)?;
+        for b in g.json["buffers"].as_array().into_iter().flatten() {
             let uri = b["uri"]
                 .as_str()
                 .ok_or("embedded glTF buffers are not supported")?;
-            let p = path.with_file_name(uri);
-            buffers.push(std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?);
+            let p = path.with_file_name(unquote(uri));
+            g.buffers
+                .push(std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?);
         }
-        Ok(Gltf { json, buffers })
+        Ok(g)
+    }
+
+    /// Reads the buffer views behind `accessors` from disk, in file order.
+    pub fn fetch(&mut self, accessors: impl IntoIterator<Item = usize>) -> Result<(), String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let j = &self.json;
+        let n = |v: &Json, k: &str| v[k].as_u64().unwrap_or(0) as usize;
+        let mut want: Vec<(usize, usize, usize, usize)> = accessors
+            .into_iter()
+            .filter_map(|a| j["accessors"][a]["bufferView"].as_u64())
+            .map(|v| v as usize)
+            .filter(|v| !self.views.contains_key(v))
+            .map(|v| {
+                let bv = &j["bufferViews"][v];
+                (n(bv, "buffer"), n(bv, "byteOffset"), n(bv, "byteLength"), v)
+            })
+            .collect();
+        want.sort();
+        want.dedup();
+        let mut file: Option<(usize, std::fs::File)> = None;
+        for (b, off, len, v) in want {
+            if file.as_ref().is_none_or(|(fb, _)| *fb != b) {
+                let uri = j["buffers"][b]["uri"]
+                    .as_str()
+                    .ok_or("embedded glTF buffers are not supported")?;
+                let p = self.path.with_file_name(unquote(uri));
+                let f = std::fs::File::open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+                file = Some((b, f));
+            }
+            let Some((_, f)) = file.as_mut() else {
+                continue;
+            };
+            let mut data = vec![0; len];
+            f.seek(SeekFrom::Start(off as u64))
+                .and_then(|_| f.read_exact(&mut data))
+                .map_err(|e| format!("{}: {e}", self.path.display()))?;
+            self.views.insert(v, data);
+        }
+        Ok(())
     }
 
     /// An accessor's elements as f64 (any component type), `n` components each.
@@ -152,10 +205,14 @@ impl Gltf {
             5125 | 5126 => 4,
             _ => return None,
         };
-        let bv = &self.json["bufferViews"][a["bufferView"].as_u64()? as usize];
-        let buf = self.buffers.get(bv["buffer"].as_u64()? as usize)?;
-        let start = bv["byteOffset"].as_u64().unwrap_or(0) as usize
-            + a["byteOffset"].as_u64().unwrap_or(0) as usize;
+        let bvi = a["bufferView"].as_u64()? as usize;
+        let bv = &self.json["bufferViews"][bvi];
+        let off = bv["byteOffset"].as_u64().unwrap_or(0) as usize;
+        let (buf, base) = match self.views.get(&bvi) {
+            Some(v) => (v, off),
+            None => (self.buffers.get(bv["buffer"].as_u64()? as usize)?, 0),
+        };
+        let start = off - base + a["byteOffset"].as_u64().unwrap_or(0) as usize;
         let stride = bv["byteStride"].as_u64().map_or(n * size, |s| s as usize);
         let count = a["count"].as_u64()? as usize;
         let norm = a["normalized"].as_bool().unwrap_or(false);

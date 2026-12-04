@@ -1,11 +1,11 @@
 //! Window materials (environment_parallax_layered.vfx) from vmats that Source2Viewer decompiled
-//! into `<map>/materials/` (`-d`, which also writes each layer's textures there). The map's glTF
-//! export only carries the glass layer; the light seen through a window is in layers 2 and 3:
-//! a shade or curtain (Color2, covered by Mask2, glowing by SelfIllumMask2) in front of an
-//! interior (Color3, glowing by Layer3SelfIllumMask).
-//! shortcut: the parallax offsets, the glass layer and reflections are left out; add parallax if
-//! windows look flat in close shots.
-
+//! into the map folder at their game paths (`-d`, which also writes each layer's textures). The
+//! map's glTF export only carries layer 1, the surface over the windows (Color1, covering where
+//! Mask1 is set). The light seen through a window is in layers 2 and 3: a shade or curtain
+//! (Color2, covered by Mask2, glowing by SelfIllumMask2) in front of an interior (Color3,
+//! glowing by Layer3SelfIllumMask).
+//! shortcut: the parallax offsets, layer 1's own normals and reflections are left out; add
+//! parallax if windows look flat in close shots.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -44,6 +44,8 @@ pub struct Window {
     pub glow2: [f32; 3],
     pub glow3: [f32; 3],
     pub flags: [f32; 3],
+    /// Layer 2 vertex colour strength (per-window light on/off in merged meshes).
+    pub vcol2: f32,
 }
 
 fn floats(v: Option<&String>) -> Vec<f32> {
@@ -74,6 +76,7 @@ pub fn window(kv: &HashMap<String, String>) -> Option<Window> {
             f("g_bLayer3UseSecondaryUV", 0.0),
             f("g_fVertexColorStrength3", 0.0),
         ],
+        vcol2: f("g_fVertexColorStrength2", 0.0),
     })
 }
 
@@ -100,19 +103,35 @@ fn acsb(c: [u8; 4], k: &[f32]) -> [f32; 3] {
     c.map(|x| ((luma + (x - luma) * sat) * bri).clamp(0.0, 1.0))
 }
 
-/// Layer `n` (2 or 3) as one sRGB image: colour times its glow mask, alpha = coverage (Mask2;
-/// 1 for layer 3). `root` is the folder the vmat's texture paths start from.
-pub fn layer(vmat: &Path, root: &Path, n: u32) -> Option<image::RgbaImage> {
+/// Layer `n` as one image:
+/// 1: the surface over the windows (Color1), alpha = where it covers them (Mask1; none if unset);
+/// 2: the shade, colour times its glow mask (sRGB), alpha = its coverage (Mask2);
+/// 3: the interior, colour times its glow mask, stored linear.
+/// Texture paths start at the export folder: the first parent of the vmat that holds them.
+pub fn layer(vmat: &Path, n: u32) -> Option<image::RgbaImage> {
     let kv = parse(&std::fs::read_to_string(vmat).ok()?);
-    let white = || image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4]));
-    let (glow, cover) = if n == 2 {
-        ("TextureSelfIllumMask2", tex(&kv, "TextureMask2", root))
-    } else {
-        ("TextureLayer3SelfIllumMask", None)
+    let file = kv
+        .iter()
+        .find(|(k, v)| k.starts_with("Texture") && !v.starts_with('['))
+        .map(|(_, v)| v.clone());
+    let root = vmat
+        .ancestors()
+        .skip(1)
+        .find(|a| file.as_ref().is_none_or(|f| a.join(f).exists()))?;
+    let one = |v: u8| image::RgbaImage::from_pixel(1, 1, image::Rgba([v; 4]));
+    let (glow, cover) = match n {
+        1 => (
+            None,
+            tex(&kv, "TextureMask1", root).unwrap_or_else(|| one(0)),
+        ),
+        2 => (
+            tex(&kv, "TextureSelfIllumMask2", root),
+            tex(&kv, "TextureMask2", root).unwrap_or_else(|| one(255)),
+        ),
+        _ => (tex(&kv, "TextureLayer3SelfIllumMask", root), one(255)),
     };
-    let color = tex(&kv, &format!("TextureColor{n}"), root).unwrap_or_else(white);
-    let glow = tex(&kv, glow, root).unwrap_or_else(white);
-    let cover = cover.unwrap_or_else(white);
+    let color = tex(&kv, &format!("TextureColor{n}"), root).unwrap_or_else(|| one(255));
+    let glow = glow.unwrap_or_else(|| one(255));
     let k = floats(kv.get(&format!("g_vAlbedoContrastSaturationBrightness{n}")));
     let (w, h) = [&color, &glow, &cover]
         .iter()
@@ -122,9 +141,21 @@ pub fn layer(vmat: &Path, root: &Path, n: u32) -> Option<image::RgbaImage> {
     Some(image::RgbaImage::from_fn(w, h, |x, y| {
         let c = acsb(at(&color, x, y).0, &k);
         let g = at(&glow, x, y)[0] as f32 / 255.0;
-        let px = c.map(|v| (v * g * 255.0).round() as u8);
+        let c = c.map(|v| {
+            let v = v * g;
+            if n == 3 { srgb_to_linear(v) } else { v }
+        });
+        let px = c.map(|v| (v * 255.0).round() as u8);
         image::Rgba([px[0], px[1], px[2], at(&cover, x, y)[0]])
     }))
+}
+
+fn srgb_to_linear(v: f32) -> f32 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 #[cfg(test)]
@@ -149,7 +180,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("w.vmat");
         std::fs::write(&p, VMAT).unwrap();
-        let l = super::layer(&p, &dir, 2).unwrap();
+        let l = super::layer(&p, 2).unwrap();
         assert_eq!(l.get_pixel(0, 0).0, [0, 0, 0, 255]);
         std::fs::remove_dir_all(&dir).ok();
     }
