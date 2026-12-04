@@ -105,8 +105,9 @@ fn acsb(c: [u8; 4], k: &[f32]) -> [f32; 3] {
 
 /// Layer `n` as one image:
 /// 1: the surface over the windows (Color1), alpha = where it covers them (Mask1; none if unset);
-/// 2: the shade, colour times its glow mask (sRGB), alpha = its coverage (Mask2);
-/// 3: the interior, colour times its glow mask, stored linear.
+/// 2: the shade (sRGB), alpha = its coverage (Mask2);
+/// 3: the interior, stored linear, alpha = its glow mask;
+/// 4: layer 2's glow mask, grey.
 /// Texture paths start at the export folder: the first parent of the vmat that holds them.
 pub fn layer(vmat: &Path, n: u32) -> Option<image::RgbaImage> {
     let kv = parse(&std::fs::read_to_string(vmat).ok()?);
@@ -125,14 +126,22 @@ pub fn layer(vmat: &Path, n: u32) -> Option<image::RgbaImage> {
             tex(&kv, "TextureMask1", root).unwrap_or_else(|| one(0)),
         ),
         2 => (
-            tex(&kv, "TextureSelfIllumMask2", root),
+            None,
             tex(&kv, "TextureMask2", root).unwrap_or_else(|| one(255)),
         ),
-        _ => (tex(&kv, "TextureLayer3SelfIllumMask", root), one(255)),
+        3 => (tex(&kv, "TextureLayer3SelfIllumMask", root), one(255)),
+        _ => (None, one(255)),
     };
-    let color = tex(&kv, &format!("TextureColor{n}"), root).unwrap_or_else(|| one(255));
+    let color = match n {
+        4 => tex(&kv, "TextureSelfIllumMask2", root),
+        _ => tex(&kv, &format!("TextureColor{n}"), root),
+    }
+    .unwrap_or_else(|| one(255));
     let glow = glow.unwrap_or_else(|| one(255));
-    let k = floats(kv.get(&format!("g_vAlbedoContrastSaturationBrightness{n}")));
+    let k = match n {
+        4 => vec![],
+        _ => floats(kv.get(&format!("g_vAlbedoContrastSaturationBrightness{n}"))),
+    };
     let (w, h) = [&color, &glow, &cover]
         .iter()
         .fold((1, 1), |(w, h), i| (w.max(i.width()), h.max(i.height())));
@@ -140,13 +149,14 @@ pub fn layer(vmat: &Path, n: u32) -> Option<image::RgbaImage> {
         |i: &image::RgbaImage, x: u32, y: u32| *i.get_pixel(x * i.width() / w, y * i.height() / h);
     Some(image::RgbaImage::from_fn(w, h, |x, y| {
         let c = acsb(at(&color, x, y).0, &k);
-        let g = at(&glow, x, y)[0] as f32 / 255.0;
-        let c = c.map(|v| {
-            let v = v * g;
-            if n == 3 { srgb_to_linear(v) } else { v }
-        });
+        let c = c.map(|v| if n == 3 { srgb_to_linear(v) } else { v });
         let px = c.map(|v| (v * 255.0).round() as u8);
-        image::Rgba([px[0], px[1], px[2], at(&cover, x, y)[0]])
+        let a = if n == 3 {
+            at(&glow, x, y)[0]
+        } else {
+            at(&cover, x, y)[0]
+        };
+        image::Rgba([px[0], px[1], px[2], a])
     }))
 }
 
@@ -175,13 +185,19 @@ mod tests {
     }
 
     #[test]
-    fn glow_mask_zero_turns_the_layer_off() {
+    fn layer_2_keeps_its_colour_and_its_glow_goes_to_layer_4() {
         let dir = std::env::temp_dir().join(format!("s2fm-vmat-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("w.vmat");
         std::fs::write(&p, VMAT).unwrap();
-        let l = super::layer(&p, 2).unwrap();
-        assert_eq!(l.get_pixel(0, 0).0, [0, 0, 0, 255]);
+        assert_eq!(
+            super::layer(&p, 2).unwrap().get_pixel(0, 0).0,
+            [128, 128, 128, 255]
+        );
+        assert_eq!(
+            super::layer(&p, 4).unwrap().get_pixel(0, 0).0,
+            [0, 0, 0, 255]
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

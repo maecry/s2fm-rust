@@ -482,7 +482,7 @@ fn windows(mats: &mut [Material], dir: &Path) {
             None,
             Some(p.with_extension("layer3")),
             Some(p.with_extension("layer2")),
-            None,
+            Some(p.with_extension("layer4")),
         ];
         let k = WINDOW_GLOW;
         m.params[0] = [1.0; 4];
@@ -499,7 +499,7 @@ type Mips = Vec<(u32, u32, Vec<u8>)>;
 /// The image at `path`, halved until its largest side is at most `cap`.
 fn decode(path: &Path, cap: u32) -> Option<Mips> {
     let mut img = match path.extension().and_then(|e| e.to_str()) {
-        Some(e @ ("layer1" | "layer2" | "layer3")) => crate::vmat::layer(
+        Some(e @ ("layer1" | "layer2" | "layer3" | "layer4")) => crate::vmat::layer(
             &path.with_extension("vmat"),
             e.as_bytes()[5] as u32 - b'0' as u32,
         )?,
@@ -766,7 +766,8 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
 
 @fragment fn fs(i: VO, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // Windows (m.win.x = 1): base is layer 1 (alpha = where it covers the window), emissive
-    // the shade (layer 2, alpha = its coverage), ORM the interior light (layer 3, linear).
+    // the shade (layer 2, alpha = its coverage), ORM the interior (layer 3, linear, alpha = its
+    // glow mask), overlay layer 2's glow mask.
     let win = m.win.x > 0.5;
     let tb = textureSample(t_base, s, i.uv);
     let base = vec4<f32>(layer_albedo(tb.rgb, i.w, i.n), tb.a) * m.base * i.c;
@@ -788,7 +789,10 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     let n = normalize(tt * tn.x + bb * tn.y + nn * tn.z);
     let v = normalize(g.eye.xyz - i.w);
     let l = -normalize(g.sun_dir.xyz);
-    let diffuse = base.rgb * (1.0 - metal);
+    // Windows are lit as their mixed albedo, mix(mix(layer 3, layer 2, mask 2), layer 1, mask 1),
+    // and glow on top (environment_parallax_layered.vfx).
+    let wa = mix(mix(os.rgb, es.rgb, es.a), base.rgb, tb.a);
+    let diffuse = select(base.rgb, wa, win) * (1.0 - metal);
     let f0 = mix(vec3<f32>(0.04), base.rgb, metal);
     let nl = max(dot(n, l), 0.0);
     var col: vec3<f32>;
@@ -814,11 +818,12 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         col = (diffuse + f0 * (1.0 - rough) * 0.5) * amb * ao;
     }
     if (win) {
-        let e3 = os.rgb * m.glow3.rgb * mix(vec3<f32>(1.0), i.c.rgb, m.win.w);
-        var wc = mix(e3, emit * mix(vec3<f32>(1.0), i.c.rgb, m.glow3.w), es.a);
+        let g2 = textureSample(t_overlay, s, select(i.uv, i.uv1, m.win.y > 0.5)).r;
+        let e3 = os.rgb * os.a * m.glow3.rgb * mix(vec3<f32>(1.0), i.c.rgb, m.win.w);
+        var wc = mix(e3, emit * g2 * mix(vec3<f32>(1.0), i.c.rgb, m.glow3.w), es.a);
         // Brightest window light, hue kept (SFM's lit windows never clip to white).
         wc *= min(1.0, 1.0 / max(max(wc.r, wc.g), max(wc.b, 1e-4)));
-        col = mix(wc, col, tb.a);
+        col += wc * (1.0 - tb.a);
     } else {
         col += emit;
     }
