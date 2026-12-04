@@ -191,10 +191,21 @@ fn npr(vmat: &Json) -> [f32; 4] {
     [on, lin(0), lin(1), lin(2)]
 }
 
+/// A texture a vmat names by game path, as Source2Viewer decompiled it (`-d`, a .png) under the
+/// export root: the first ancestor folder of the glTF file that holds it.
+fn beside(file: &Path, game_path: &str) -> Option<PathBuf> {
+    let rel = Path::new(game_path).with_extension("png");
+    file.ancestors()
+        .skip(1)
+        .map(|a| a.join(&rel))
+        .find(|p| p.exists())
+}
+
 /// Layer 1's albedo controls of an environment_blend/environment_layer/pbr vmat (glTF extras):
-/// [contrast, saturation, brightness, 1], [tint (linear), 1], [world overlay brightness
-/// contrast, darkness contrast, 1 / tiling, strength], and the overlay image (exported at its
-/// game path under the map folder). None for other shaders.
+/// [contrast, saturation, brightness, 1 + mask flags (1: the colour tint is masked, 2: the
+/// vertex colour is, 4: by the image's red rather than tint.w)], [tint (linear), constant
+/// mask], [world overlay brightness contrast, darkness contrast, 1 / tiling, strength], and the
+/// image for the overlay slot: the world overlay, or pbr's tint mask. None for other shaders.
 fn layer_albedo(file: &Path, vmat: &Json) -> Option<([[f32; 4]; 3], Option<PathBuf>)> {
     let shader = vmat["ShaderName"].as_str()?;
     if !matches!(
@@ -213,31 +224,43 @@ fn layer_albedo(file: &Path, vmat: &Json) -> Option<([[f32; 4]; 3], Option<PathB
                 .map_or(d[i], |x| x as f32)
         })
     };
-    // pbr.vfx's are baked into its compiled colour texture; only the tint is applied at runtime.
-    let [con, sat, bri, _] = if shader == "pbr.vfx" {
-        [1.0; 4]
-    } else {
-        vec("g_vAlbedoContrastSaturationBrightness1", [1.0; 4])
-    };
-    // The tint mask is packed into the colour texture's alpha, which the export drops: a
-    // constant mask is used as is.
-    // shortcut: a textured tint mask counts as all on; export the mask if tinted trim shows wrong.
-    let mask = if int("g_bMaskColorTint1", 0) != 0 {
-        vec("TextureTintMask1", [1.0; 4])[0]
-    } else {
-        1.0
-    };
+    // All three apply them at runtime (g_mAlbedoColorCorrect = MatrixColorCorrect2 of these and
+    // the colour texture's average).
+    let [con, sat, bri, _] = vec("g_vAlbedoContrastSaturationBrightness1", [1.0; 4]);
+    // The tint mask: pbr's g_tTintMask (g_tTintMaskRimLightMask's red with NPR lighting),
+    // decompiled beside the export; environment_blend/layer pack theirs into the colour
+    // texture's alpha, which the export drops, so only a constant one is used there.
+    // shortcut: a missing tint mask image counts as all on.
+    let textures = &vmat["TextureParams"];
+    let mask_image = (shader == "pbr.vfx" && !vmat["VectorParams"]["TextureTintMask1"].is_array())
+        .then(|| {
+            textures["g_tTintMask"]
+                .as_str()
+                .or(textures["g_tTintMaskRimLightMask"].as_str())
+        })
+        .flatten()
+        .and_then(|t| beside(file, t));
+    let flags = [
+        int("g_bMaskColorTint1", 0) != 0,
+        shader == "pbr.vfx" && int("g_bMaskVertexColorTint1", 0) != 0,
+        mask_image.is_some(),
+    ]
+    .iter()
+    .zip([1.0, 2.0, 4.0])
+    .map(|(&on, bit)| if on { bit } else { 0.0 })
+    .sum::<f32>();
     let t = vec("g_vColorTint1", [1.0; 4]);
     let lin = |c: f32| crate::vmat::srgb_to_linear(c);
-    let tint = [lin(t[0]), lin(t[1]), lin(t[2]), mask];
+    let tint = [
+        lin(t[0]),
+        lin(t[1]),
+        lin(t[2]),
+        vec("TextureTintMask1", [1.0; 4])[0],
+    ];
     let overlay = (int("F_WORLD_OVERLAY", 0) != 0)
-        .then(|| vmat["TextureParams"]["g_tColorWorldOverlay"].as_str())
+        .then(|| textures["g_tColorWorldOverlay"].as_str())
         .flatten()
-        .map(|t| {
-            let dir = file.parent().unwrap_or(Path::new("."));
-            dir.join(Path::new(t).with_extension("png"))
-        })
-        .filter(|p| p.exists());
+        .and_then(|t| beside(file, t));
     let ov = match overlay {
         Some(_) => [
             num("g_flWorldOverlayBrightnessContrast", 1.0),
@@ -247,7 +270,10 @@ fn layer_albedo(file: &Path, vmat: &Json) -> Option<([[f32; 4]; 3], Option<PathB
         ],
         None => [0.0; 4],
     };
-    Some(([[con, sat, bri, 1.0], tint, ov], overlay))
+    Some((
+        [[con, sat, bri, 1.0 + flags], tint, ov],
+        overlay.or(mask_image),
+    ))
 }
 
 /// environment_layer's self-illum (decompiled): g_tPacked1's red channel (TextureSelfIllum1,
@@ -263,14 +289,10 @@ fn layer_glow(file: &Path, vmat: &Json) -> Option<(Option<PathBuf>, [f32; 4])> {
     let tint: [f32; 3] = std::array::from_fn(|i| {
         crate::vmat::srgb_to_linear(t.get(i).and_then(Json::as_f64).unwrap_or(1.0) as f32)
     });
-    let mask = vmat["TextureParams"]["g_tPacked1"].as_str().map(|t| {
-        let dir = file.parent().unwrap_or(Path::new("."));
-        dir.join(Path::new(t).with_extension("png"))
-    });
-    Some((
-        mask.filter(|p| p.exists()),
-        [tint[0], tint[1], tint[2], scale],
-    ))
+    let mask = vmat["TextureParams"]["g_tPacked1"]
+        .as_str()
+        .and_then(|t| beside(file, t));
+    Some((mask, [tint[0], tint[1], tint[2], scale]))
 }
 
 /// One glTF file's triangles in Source inches, and its draws (material, first index, count, centre).
@@ -1351,14 +1373,14 @@ fn ggx(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32, f0: vec3<f32>) -> v
 // environment_blend.vfx layer 1: contrast/saturation/brightness, colour tint, then the world
 // overlay: a texture projected along the two most facing world axes, as a signed (2x - 1)
 // brighten/darken through its contrast curves.
-fn layer_albedo(c0: vec3<f32>, w: vec3<f32>, n0: vec3<f32>) -> vec3<f32> {
+fn layer_albedo(c0: vec3<f32>, w: vec3<f32>, n0: vec3<f32>, tm: f32) -> vec3<f32> {
     if (m.acsb.w < 0.5) { return c0; }
     // MatrixColorCorrect2: contrast about the texture's average colour, then saturation about
     // its luminance, then brightness.
     var c = max((c0 - m.avg.rgb) * m.acsb.x + m.avg.rgb, vec3<f32>(0.0));
     let l = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
     c = (l + (c - l) * m.acsb.y) * m.acsb.z;
-    c = mix(c, c * m.tint.rgb, m.tint.w);
+    c = mix(c, c * m.tint.rgb, tm);
     if (m.overlay.w <= 0.0) { return c; }
     let a = abs(normalize(n0));
     // Major and second axes, and how much each faces the surface.
@@ -1401,7 +1423,14 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     let uv3 = select(i.uv, i.uv1, m.win.z > 0.5)
         - select(vec2<f32>(0.0), clamp(pt, -m.tint.ww, m.tint.ww) * m.tint.y * pc, win);
     let tb = textureSample(t_base, s, i.uv);
-    var base = vec4<f32>(layer_albedo(tb.rgb, i.w, i.n), tb.a) * m.base * i.c;
+    // The tint mask (layer_albedo's flags in acsb.w): the colour tint and, for pbr, the vertex
+    // colour (with the draw's tint) go through it.
+    let tbits = u32(max(m.acsb.w, 1.0)) - 1u;
+    let tsample = textureSample(t_overlay, s, i.uv).r;
+    let tmask = select(m.tint.w, tsample, (tbits & 4u) != 0u);
+    let vmask = select(1.0, tmask, (tbits & 2u) != 0u);
+    var base = vec4<f32>(layer_albedo(tb.rgb, i.w, i.n, select(1.0, tmask, (tbits & 1u) != 0u)), tb.a)
+        * vec4<f32>(mix(vec3<f32>(1.0), m.base.rgb * i.c.rgb, vmask), m.base.a * i.c.a);
     // The outline's albedo: npr_dummy.vmat's outline colour (dark and bright alike) over it.
     if (i.hull > 0.5) { base = vec4<f32>(mix(base.rgb, vec3<f32>(0.039, 0.0039, 0.0039), 0.749), base.a); }
     // environment_simple (m.rim.z): opaque; the vertex alpha is its self-illum, uv1 its
