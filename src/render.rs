@@ -632,8 +632,26 @@ fn windows(mats: &mut [Material], dir: &Path) {
     }
 }
 
-/// RGBA8 mip chain of an image, its largest side at most MAX_TEX.
+/// Mip chain of an image, its largest side at most MAX_TEX: BC3 blocks when its size is a
+/// multiple of 4 (a quarter of the GPU memory), RGBA8 otherwise; see `is_bc`.
 type Mips = Vec<(u32, u32, Vec<u8>)>;
+
+/// Whether `mips` holds BC3 blocks: one byte per texel at the top level (RGBA8 has four).
+fn is_bc(mips: &Mips) -> bool {
+    mips[0].2.len() == (mips[0].0 * mips[0].1) as usize
+}
+
+/// BC3 (DXT5) blocks of an RGBA8 image.
+fn bc3(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let f = texpresso::Format::Bc3;
+    let mut out = vec![0; f.compressed_size(w as usize, h as usize)];
+    let params = texpresso::Params {
+        algorithm: texpresso::Algorithm::RangeFit,
+        ..Default::default()
+    };
+    f.compress(rgba, w as usize, h as usize, params, &mut out);
+    out
+}
 
 /// The image at `path`, halved until its largest side is at most `cap`.
 fn decode(path: &Path, cap: u32) -> Option<Mips> {
@@ -652,9 +670,13 @@ fn decode(path: &Path, cap: u32) -> Option<Mips> {
         let next = half(last);
         mips.push(next);
     }
+    let bc = mips[0].width() % 4 == 0 && mips[0].height() % 4 == 0;
     Some(
         mips.into_iter()
-            .map(|m| (m.width(), m.height(), m.into_raw()))
+            .map(|m| {
+                let (w, h) = (m.width(), m.height());
+                (w, h, if bc { bc3(&m, w, h) } else { m.into_raw() })
+            })
             .collect(),
     )
 }
@@ -1306,11 +1328,46 @@ fn gpu() -> Result<Gpu, String> {
     .map_err(|e| format!("no GPU: {e}"))?;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("s2fm render"),
+        required_features: wgpu::Features::TEXTURE_COMPRESSION_BC,
         required_limits: adapter.limits(),
         ..Default::default()
     }))
     .map_err(|e| format!("no GPU device: {e}"))?;
     Ok(Gpu { device, queue })
+}
+
+/// Bytes of one vertex on the GPU (`pack`).
+const PACKED: usize = 64;
+
+/// Vertices (STRIDE floats each: position, normal, tangent, uv, colour, lightmap uv, probe
+/// light, uv1) as the GPU reads them, about two thirds of the size: normal and tangent as
+/// snorm16, colour as unorm8, probe light as f16; positions and uvs stay f32.
+fn pack(verts: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(verts.len() / STRIDE * PACKED);
+    for v in verts.chunks(STRIDE) {
+        let f32s =
+            |out: &mut Vec<u8>, a: &[f32]| a.iter().for_each(|x| out.extend(x.to_le_bytes()));
+        let snorm = |out: &mut Vec<u8>, a: [f32; 4]| {
+            a.iter().for_each(|x| {
+                out.extend(((x.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes())
+            })
+        };
+        f32s(&mut out, &v[0..3]);
+        snorm(&mut out, [v[3], v[4], v[5], 0.0]);
+        snorm(&mut out, [v[6], v[7], v[8], v[9]]);
+        f32s(&mut out, &v[10..12]);
+        out.extend(
+            v[12..16]
+                .iter()
+                .map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8),
+        );
+        f32s(&mut out, &v[16..18]);
+        for x in [v[18], v[19], v[20], 0.0] {
+            out.extend(half::f16::from_f32(x).to_le_bytes());
+        }
+        f32s(&mut out, &v[21..23]);
+    }
+    out
 }
 
 fn bytes<T: Copy>(v: &[T]) -> &[u8] {
@@ -1324,6 +1381,7 @@ fn texture(gpu: &Gpu, mips: Option<&Mips>, srgb: bool, fallback: [u8; 4]) -> wgp
     let one = vec![(1, 1, fallback.to_vec())];
     let mips = mips.unwrap_or(&one);
     let (w, h, _) = mips[0];
+    let bc = is_bc(mips);
     let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
@@ -1334,15 +1392,22 @@ fn texture(gpu: &Gpu, mips: Option<&Mips>, srgb: bool, fallback: [u8; 4]) -> wgp
         mip_level_count: mips.len() as u32,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: if srgb {
-            wgpu::TextureFormat::Rgba8UnormSrgb
-        } else {
-            wgpu::TextureFormat::Rgba8Unorm
+        format: match (bc, srgb) {
+            (true, true) => wgpu::TextureFormat::Bc3RgbaUnormSrgb,
+            (true, false) => wgpu::TextureFormat::Bc3RgbaUnorm,
+            (false, true) => wgpu::TextureFormat::Rgba8UnormSrgb,
+            (false, false) => wgpu::TextureFormat::Rgba8Unorm,
         },
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     for (level, (mw, mh, data)) in mips.iter().enumerate() {
+        // BC rows are 4 texels high, 16 bytes per 4 wide; small mips copy whole blocks.
+        let (bw, bh) = if bc {
+            (mw.div_ceil(4) * 4, mh.div_ceil(4) * 4)
+        } else {
+            (*mw, *mh)
+        };
         gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &tex,
@@ -1353,12 +1418,12 @@ fn texture(gpu: &Gpu, mips: Option<&Mips>, srgb: bool, fallback: [u8; 4]) -> wgp
             data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(mw * 4),
-                rows_per_image: Some(*mh),
+                bytes_per_row: Some(if bc { bw * 4 } else { mw * 4 }),
+                rows_per_image: Some(if bc { bh / 4 } else { *mh }),
             },
             wgpu::Extent3d {
-                width: *mw,
-                height: *mh,
+                width: bw,
+                height: bh,
                 depth_or_array_layers: 1,
             },
         );
@@ -1967,12 +2032,13 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         bind_group_layouts: &[Some(&glayout), Some(&mlayout)],
         immediate_size: 0,
     });
-    let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x2, 4 => Float32x4, 5 => Float32x2, 6 => Float32x3, 7 => Float32x2];
+    // As `pack` lays a vertex out.
+    let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm16x4, 2 => Snorm16x4, 3 => Float32x2, 4 => Unorm8x4, 5 => Float32x2, 6 => Float16x4, 7 => Float32x2];
     let skin_attrs = wgpu::vertex_attr_array![8 => Float32x4, 9 => Float32x4];
     // Pipelines by (alpha, two-sided, skinned, outline hull).
     let pipeline = |alpha: Alpha, two_sided: bool, skinned: bool, hull: bool| {
         let rest = wgpu::VertexBufferLayout {
-            array_stride: (STRIDE * 4) as u64,
+            array_stride: PACKED as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &attrs,
         };
@@ -2063,7 +2129,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
     });
     let pre_pipe = |two_sided: bool, skinned: bool| {
         let rest = wgpu::VertexBufferLayout {
-            array_stride: (STRIDE * 4) as u64,
+            array_stride: PACKED as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &attrs,
         };
@@ -2265,7 +2331,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         .map(|m| {
             let v = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
-                contents: bytes(&m.verts),
+                contents: &pack(&m.verts),
                 usage: wgpu::BufferUsages::VERTEX,
             });
             let i = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2741,6 +2807,22 @@ mod tests {
         let c = clip([110.0, 100.0, 50.0, 1.0]);
         assert!((c[0] / c[3] + 1.0).abs() < 1e-5 && (c[1] / c[3] - 1.0).abs() < 1e-5);
         assert!((c[2] / c[3] - super::NEAR as f32 / 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn vertices_pack_to_64_bytes_and_textures_to_bc3_blocks() {
+        let mut v = [0.0f32; STRIDE];
+        v[3] = 1.0; // normal x
+        v[12] = 1.0; // colour r
+        v[18] = 2.5; // probe light
+        let p = pack(&v);
+        assert_eq!(p.len(), PACKED);
+        assert_eq!(i16::from_le_bytes([p[12], p[13]]), 32767);
+        assert_eq!(p[36], 255);
+        assert_eq!(half::f16::from_le_bytes([p[48], p[49]]).to_f32(), 2.5);
+        let mips = vec![(4, 4, bc3(&[200; 64], 4, 4)), (2, 2, bc3(&[200; 16], 2, 2))];
+        assert!(is_bc(&mips));
+        assert!(!is_bc(&vec![(4, 4, vec![0; 64])]));
     }
 
     #[test]
