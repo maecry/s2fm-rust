@@ -649,8 +649,6 @@ fn load_file(
                         ],
                         _ => [1.0; 4],
                     };
-                    // Merged map meshes give all-zero colour to parts that had no vertex paint.
-                    let c = if c == [0.0; 4] { [1.0; 4] } else { c };
                     // vColorBlendValues: roughness, metalness, self-illum (x10), tint weight.
                     let b = match blend_params.as_deref() {
                         Some((b, 4)) => [b[v * 4], b[v * 4 + 1], b[v * 4 + 2], b[v * 4 + 3]],
