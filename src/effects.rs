@@ -1096,6 +1096,68 @@ fn cast_column(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
     });
 }
 
+/// beam_flame_shape (`cast_wave`), under the particle-textures export.
+pub const FLAME_TEXTURE: &str = "materials/particle/beams/beam_flame_shape.png";
+
+/// ratking_standard_bearer_cast_wave.vpcf (a child of the banner's cast): 50 particles at once
+/// on an even ring wave of 22 an orbit (so a little over two turns) from radius 10 thrown out
+/// at 1000, drag 0.18 (C_OP_BasicMovement), 30 over control point 0 (an offset of 1 times its
+/// radius, m_bProportional); living 0.5 s; radius 30 times a curve over its life (1, 0.93 at
+/// 0.23, 0.17 at 0.65, 0); alpha 0.6 times one (1, 0.4 at 0.36, 0); colour m_ConstantColor
+/// [190 166 139]; field 18 its number normalized times 20. C_OP_RenderRopes through them,
+/// facing the camera: beam_flame_shape (U across, V field 18, m_bUseScalarForTextureCoordinate),
+/// unlit (self-illum 1, diffuse 0), overbright 5, add self 1 (a gain of 10), alpha blended
+/// (the vpcf sets no blend mode). Shape 20.
+/// shortcut: straight between particles (tessellation 6 not drawn); noise_flame_warp's UV
+/// distortion left out; the ring's first angle taken as 0.
+fn cast_wave(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
+    const RADIUS: &[Key] = &[
+        [0.0, 1.0, -0.066029, -0.066029],
+        [0.22512, 0.9292, -1.283402, -1.283402],
+        [0.646968, 0.16968, -1.199154, -1.199154],
+        [1.0, 0.0, -0.480636, -0.480636],
+    ];
+    const ALPHA: &[Key] = &[
+        [0.0, 1.0, -1.657383, -1.657383],
+        [0.364478, 0.39592, -1.0, -1.0],
+        [1.0, 0.0, -0.622984, -0.622984],
+    ];
+    let x = age / 0.5;
+    if x >= 1.0 {
+        return;
+    }
+    // The ring's radius: Verlet from 10 at 1000 a second, drag 0.18.
+    let dt = 1.0 / 30.0;
+    let (mut r, mut m) = (10.0f32, 1000.0 * dt);
+    let mut left = age;
+    while left > 0.0 {
+        let step = left.min(dt);
+        m *= 0.82f32.powf(30.0 * step) * step / dt;
+        r += m;
+        left -= step;
+    }
+    let lin = |c: f32| crate::vmat::srgb_to_linear(c / 255.0);
+    let alpha = (0.6 * curve(ALPHA, x)).clamp(0.0, 1.0);
+    let half = 30.0 * curve(RADIUS, x).max(0.0);
+    let c = [190.0f32, 166.0, 139.0].map(|v| lin(v) * 10.0);
+    let at = |n: f32| {
+        let a = std::f32::consts::TAU * n / 22.0;
+        [p0[0] + r * a.cos(), p0[1] + r * a.sin(), p0[2] + 30.0]
+    };
+    for n in 0..49u32 {
+        let (q0, q1) = (at(n as f32), at(n as f32 + 1.0));
+        // V (field 18) at this particle, over 100 in axis.w's fraction (hl 1).
+        let v = n as f32 / 49.0 * 20.0;
+        let h = [0, 1, 2].map(|k| 0.5 * (q1[k] - q0[k]));
+        out.push(Sprite {
+            pos: [0, 1, 2].map(|k| 0.5 * (q0[k] + q1[k])),
+            size: half,
+            colour: [c[0], c[1], c[2], 20.0 + 0.9 * alpha],
+            axis: [h[0], h[1], h[2], 1.0 + v / 100.0],
+        });
+    }
+}
+
 /// ratking_standard_bearer_cast_dust.vpcf (a child of the banner's cast): 5 smoke puffs at once
 /// and 32 a second for 1 s, in a flat ring 40..100 out from control point 0 and 10 under it,
 /// thrown out at 75..120 plus velocity noise (-200 -200 75)..(200 200 150); Verlet with drag
@@ -1891,6 +1953,7 @@ impl System {
                     }
                 }
                 Kind::Cast => {
+                    cast_wave(f(p0), age as f32, out);
                     cast_column(f(p0), age as f32, out);
                     cast_spiral(f(p0), age as f32, self.el as u32, out);
                     cast_dust(f(p0), age as f32, self.el as u32, out);

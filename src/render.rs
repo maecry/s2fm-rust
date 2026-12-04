@@ -1623,6 +1623,8 @@ fn effect_light_sums(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, ro
 @group(0) @binding(33) var splash_t: texture_2d<f32>;
 // water_splash_shear's 16 frames in a 4 x 4 atlas (effects::SHEAR_FRAMES): luma, alpha.
 @group(0) @binding(34) var shear_t: texture_2d<f32>;
+// beam_flame_shape's luma and alpha (effects::FLAME_TEXTURE).
+@group(0) @binding(35) var flame_t: texture_2d<f32>;
 struct Decaled { albedo: vec3<f32>, rough: f32, n: vec3<f32> }
 fn ground_decals(p: vec3<f32>, n0: vec3<f32>, albedo0: vec3<f32>, rough0: f32) -> Decaled {
     var albedo = albedo0;
@@ -2420,6 +2422,16 @@ fn rope_lookup(x: f32, layers: f32) -> f32 {
 }
 
 @fragment fn fs_sprite(i: SO) -> @location(0) vec4<f32> {
+    if (i.c.a > 19.95) {
+        // The banner cast's wave (effects::cast_wave): beam_flame_shape's luma (sRGB) and
+        // alpha, U across, V field 18 (this step's start in i.dark's fraction times 100, 20 / 49
+        // a step); alpha blended premultiplied, alpha (a - 20) / 0.9.
+        let u = i.q.y * 0.5 + 0.5;
+        let v = fract(i.dark) * 100.0 + (i.q.x * 0.5 + 0.5) * 20.0 / 49.0;
+        let la = textureSampleLevel(flame_t, sky_s, vec2<f32>(u, fract(v)), 0.0).rg;
+        let a = la.y * (i.c.a - 20.0) / 0.9;
+        return vec4<f32>(i.c.rgb * pow(la.x, 2.2) * a, a);
+    }
     if (i.c.a > 16.95) {
         // The explosion aoe's ropes (effects::explode_aoe), U across (0 at the bottom), added.
         let u = i.q.y * 0.5 + 0.5;
@@ -3202,6 +3214,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             tex_entry(32, true),
             tex_entry(33, true),
             tex_entry(34, true),
+            tex_entry(35, true),
             wgpu::BindGroupLayoutEntry {
                 binding: 23,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3620,6 +3633,17 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         }
     }
     let shear_view = tex2d(512, 512, wgpu::TextureFormat::Rg8Unorm, &shear);
+    let (fw, fh, flame) = ptex(crate::effects::FLAME_TEXTURE)
+        .map(|i| {
+            let i = i.to_rgba8();
+            let la = i.pixels().flat_map(|p| {
+                let l = (p[0] as u32 * 54 + p[1] as u32 * 183 + p[2] as u32 * 19) >> 8;
+                [l as u8, p[3]]
+            });
+            (i.width(), i.height(), la.collect::<Vec<u8>>())
+        })
+        .unwrap_or_else(|_| (1, 1, vec![0, 0]));
+    let flame_view = tex2d(fw, fh, wgpu::TextureFormat::Rg8Unorm, &flame);
     let decal_views = crate::effects::DECAL_TEXTURES.map(|f| {
         let img = grey(f);
         d.create_texture_with_data(
@@ -3811,6 +3835,10 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             wgpu::BindGroupEntry {
                 binding: 34,
                 resource: wgpu::BindingResource::TextureView(&shear_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 35,
+                resource: wgpu::BindingResource::TextureView(&flame_view),
             },
         ],
     });
