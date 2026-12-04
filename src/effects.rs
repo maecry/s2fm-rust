@@ -637,15 +637,17 @@ fn explode_streaks(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<S
         let v = 60.0 + 60.0 * h(7);
         let up = 50.0 + 50.0 * h(8) + 20.0 + 20.0 * h(9);
         let mut m = [dir[0] * v * dt, dir[1] * v * dt, up * dt];
-        let mut left = age;
+        let (mut left, mut last) = (age, dt);
         while left > 0.0 {
             let step = left.min(dt);
             let k = 0.96f32.powf(30.0 * step) * step / dt;
             m = m.map(|c| c * k);
             p = [0, 1, 2].map(|i| p[i] + m[i]);
             left -= step;
+            last = step;
         }
-        let vel = m.map(|c| c / dt);
+        // m is the last step's movement, which may be a part of a tick.
+        let vel = m.map(|c| c / last);
         let speed = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2])
             .sqrt()
             .max(1e-3);
