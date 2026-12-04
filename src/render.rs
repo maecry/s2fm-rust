@@ -2395,12 +2395,14 @@ fn rope_lookup(x: f32, rays: bool) -> f32 {
         return vec4<f32>(i.c.rgb * ga.x * ga.y, ga.y);
     }
     if (i.c.a > 7.95) {
-        // A lit smoke puff (spritecard: rgb * (light * diffuse 1), alpha blended,
-        // premultiplied; alpha (a - 8) / 0.9).
+        // A lit smoke puff (spritecard: rgb * (light * diffuse 1 + self-illum 0.1), alpha
+        // blended, premultiplied; alpha (a - 8) / 0.9), its rgb smoke_soft through its 1D
+        // colour lookup (rgb * alpha in sRGB through stepped greys, taken as sRGB).
         // Lit as its VS does, facing the camera: the light probes (the view's ambient SH where
         // none cover) plus the effects' lights.
         // shortcut: no env map or specular terms; smoke_soft as its six sequences' mean alpha
-        // by radius (0.65 at the centre, 0.23 at half, 0.02 at 0.8), its other layers left out.
+        // by radius (0.65 at the centre, 0.23 at half, 0.02 at 0.8), the lookup's rgb as its
+        // alpha-weighted mean over the sequences, 0.53; the UV distortion left out.
         let r = length(i.q);
         if (r > 1.0) { discard; }
         let k = (i.c.a - 8.0) / 0.9 * 0.65 * exp(-r * r / 0.24);
@@ -2408,7 +2410,7 @@ fn rope_lookup(x: f32, rays: bool) -> f32 {
         let pr = probe_irr(i.w, nv);
         let light = select(ambient_sh(), pr.rgb, pr.w >= 0.0)
             + effect_light_sums(i.w, nv, nv, vec3<f32>(0.04), 1.0, 1.0, false).d;
-        return vec4<f32>(i.c.rgb * light * k, k);
+        return vec4<f32>(i.c.rgb * (light + 0.1) * 0.53 * k, k);
     }
     if (i.c.a > 6.5) {
         // The rat swarm ring's ropes, alpha blended (premultiplied; alpha (a - 7) / 0.9): across
