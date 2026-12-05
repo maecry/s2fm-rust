@@ -856,7 +856,8 @@ fn grenade_sparks(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
         let k = h(9);
         let c = [[248.0f32, 249.0, 203.0], [151.0, 191.0, 88.0], [96.0, 137.0, 11.0]]
             .map(|[lo, hi, end]| lin(lo + (hi - lo) * k + (end - lo - (hi - lo) * k) * x) * 165.0 * 0.17 / 0.4);
-        trail([0, 1, 2].map(|i| p0[i] + p[i]), vel, len, 0.0, r, c, out);
+        // C_OP_RenderTrails caps the radius at the length (m_flConstrainRadiusToLengthRatio 1).
+        trail([0, 1, 2].map(|i| p0[i] + p[i]), vel, len, 0.0, r.min(len), c, out);
     }
 }
 
@@ -915,7 +916,8 @@ fn grenade_burst(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
         let pos = [0, 1, 2].map(|i| p0[i] + p[i]);
         let len = (0.1 * curve(LENGTH, x).max(0.0) * speed).min(2000.0);
         let tex = [0.088, 0.077, 0.063];
-        trail(pos, vel, len, 0.15, r, std::array::from_fn(|j| c[j] * 8.0 * tex[j] / 0.4), out);
+        // The radius capped at the length, as the sparks'.
+        trail(pos, vel, len, 0.15, r.min(len), std::array::from_fn(|j| c[j] * 8.0 * tex[j] / 0.4), out);
         let fl = [1.22, 0.95, 0.77];
         flares.push(Sprite {
             pos,
