@@ -768,7 +768,16 @@ fn explode_dust(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<Spri
 /// A point thrown out of control point 0 (Verlet, C_OP_BasicMovement at 30 ticks a second):
 /// its offset after `age` and its speed (its last step's movement over that step).
 /// `floor`: C_OP_WorldTraceConstraint against z 0 from that age on (bounce 0.5, slide 0.1).
-fn thrown(p: [f32; 3], v: [f32; 3], age: f32, keep: f32, gravity: f32, floor: Option<f32>) -> ([f32; 3], [f32; 3]) {
+/// With `floor` (the time it starts to collide), a particle that reaches the floor (z 0)
+/// after it is gone: C_OP_WorldTraceConstraint's m_bDecayBounce.
+fn thrown(
+    p: [f32; 3],
+    v: [f32; 3],
+    age: f32,
+    keep: f32,
+    gravity: f32,
+    floor: Option<f32>,
+) -> Option<([f32; 3], [f32; 3])> {
     let dt = 1.0 / 30.0;
     let (mut p, mut m, mut left, mut last) = (p, v.map(|c| c * dt), age, dt);
     while left > 0.0 {
@@ -777,13 +786,12 @@ fn thrown(p: [f32; 3], v: [f32; 3], age: f32, keep: f32, gravity: f32, floor: Op
         m = [0, 1, 2].map(|i| m[i] * k + if i == 2 { gravity * step * step } else { 0.0 });
         p = [0, 1, 2].map(|i| p[i] + m[i]);
         if floor.is_some_and(|f| age - left >= f) && p[2] < 0.0 {
-            p[2] = 0.0;
-            m = [m[0] * 0.9, m[1] * 0.9, -m[2] * 0.5];
+            return None;
         }
         left -= step;
         last = step;
     }
-    (p, m.map(|c| c / last))
+    Some((p, m.map(|c| c / last)))
 }
 
 /// A direction from C_INIT_CreateWithinSphereTransform: uniform on the sphere, or (its
@@ -839,7 +847,9 @@ fn grenade_sparks(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
         let r0 = 1.0 + h(4);
         let sp = 300.0 + 450.0 * h(5);
         let v = [d[0] * sp, d[1] * sp, d[2] * sp + 100.0 + 400.0 * h(6)];
-        let (p, vel) = thrown(d.map(|c| c * r0), v, age, 0.9, -1000.0, None);
+        let Some((p, vel)) = thrown(d.map(|c| c * r0), v, age, 0.9, -1000.0, None) else {
+            continue;
+        };
         let speed = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt();
         let len = ((0.25 + 0.25 * h(7)) * 0.5 * speed * (age / 0.1).min(1.0)).min(30.0);
         let r = (2.0 + 4.0 * bias(h(8), (1.0 - 0.545) / 2.0)) * curve(RADIUS, x).max(0.0);
@@ -889,7 +899,9 @@ fn grenade_burst(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
         let sp = 150.0 + 150.0 * h(5);
         let v = [d[0] * sp, d[1] * sp, d[2] * sp + 200.0 + 300.0 * h(6)];
         let start = [d[0] * r0, d[1] * r0, d[2] * r0 + 10.0 + 10.0 * h(7)];
-        let (p, vel) = thrown(start, v, age, 0.95, -1200.0, Some(0.065));
+        let Some((p, vel)) = thrown(start, v, age, 0.95, -1200.0, Some(0.065)) else {
+            continue;
+        };
         let speed = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt();
         let r = (4.0 + 4.0 * bias(h(8), (1.0 - 0.645) / 2.0)) * (2.0 - 1.8 * bias(x, 0.25));
         let i = if x < stops[1].0 { 0 } else { 1 };
@@ -920,9 +932,10 @@ fn grenade_burst(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
 /// sphere 10..20 round control point 0, upper half, 10..30 up, thrown out at 75..450 (control
 /// point 1's x times 0.5..3) plus up 150..350; living 0.75..1.2 s (biased, -0.3); scale 0.75..2
 /// (biased, -0.57) times a curve over its life (0 -> 0.89 -> 0.92 -> 0); Verlet, drag 0.05,
-/// gravity -1100, no collision; self-illum tint [255 171 118].
-/// shortcut: drawn as glowing cards (shape 4) of 9 times their scale, brightness 10 as before;
-/// the model, its spin and its material (ratking_scrap_grenade_scrap_metal.vmat) not drawn.
+/// gravity -1100, no collision; self-illum tint [255 171 118]. Its 10 (field 18, 10 times
+/// control point 1's y) is a material input, not a brightness.
+/// shortcut: drawn as glowing cards (shape 4) of 9 times their scale; the model, its spin and
+/// its material (ratking_scrap_grenade_scrap_metal.vmat, which reads that 10) not drawn.
 fn grenade_scrap(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
     const SCALE: &[Key] = &[
         [0.0, 0.0, 7.613913, 7.613913],
@@ -932,7 +945,7 @@ fn grenade_scrap(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
     ];
     let lin = |c: f32| crate::vmat::srgb_to_linear(c / 255.0);
     let count = 8 + (2.0 * bias(hash(seed ^ 0x68e3_1da4), (1.0 - 0.495) / 2.0)).round() as u32;
-    let tint = [255.0f32, 171.0, 118.0].map(|c| lin(c) * 10.0);
+    let tint = [255.0f32, 171.0, 118.0].map(lin);
     for n in 0..count {
         let h = |k: u32| hash(seed ^ n.wrapping_mul(0x1656_67b1) ^ k.wrapping_mul(0xd3a2_646c));
         let life = 0.75 + 0.45 * bias(h(1), (1.0 - 0.3) / 2.0);
@@ -945,7 +958,9 @@ fn grenade_scrap(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
         let sp = 75.0 + 375.0 * h(5);
         let v = [d[0] * sp, d[1] * sp, d[2] * sp + 150.0 + 200.0 * h(6)];
         let start = [d[0] * r0, d[1] * r0, d[2] * r0 + 10.0 + 20.0 * h(7)];
-        let (p, _) = thrown(start, v, age, 0.95, -1100.0, None);
+        let Some((p, _)) = thrown(start, v, age, 0.95, -1100.0, None) else {
+            continue;
+        };
         let scale = (0.75 + 1.25 * bias(h(8), (1.0 - 0.57) / 2.0)) * curve(SCALE, x).max(0.0);
         out.push(Sprite {
             pos: [0, 1, 2].map(|i| p0[i] + p[i]),
