@@ -1082,6 +1082,114 @@ fn water_main(age: f32) -> Vec<(f32, [f32; 3])> {
         .collect()
 }
 
+/// ratking_standard_bearer_explode_water_main.vpcf's own two C_OP_RenderRopes through its
+/// particles (`water_main`, its rising column; unlit: self-illum 1, diffuse 0; alpha blended).
+/// Radius noise 5..15 (taken as 10) times its control point 5 curve (1 while it rises); alpha a
+/// curve over particle number (0 at 0.26, 1 by 4) times one over its life (0, 1 by 0.12, 1
+/// until 0.76, 0). Rope 1, radius scale 2: noise_ethereal_tile (U scale 3) through its colour
+/// lookup ([88 76 58] at 0.39, [144 132 96] over 0.60..0.89, [230 224 201] at 0.98), its alpha
+/// times 0.75 + 0.25 its luminance (A_RGBALPHA at blend 0.25). Rope 2, radius scale 2.1:
+/// alpha the noise's luminance, rgb its grey lookup (black at 0.21 .. white at 0.85) times
+/// m_vecColorScale [244 237 192] times 1 + add self 1. Each keeps texture alpha above its
+/// per-particle reference, 1 - field 39 (rope 1) and 1 - field 40 (rope 2), the fields a curve
+/// over the collection's age times their initial value (taken as 1): the column dissolves from
+/// about 0.5 s (SFM's plates show it gone by banner 240).
+/// shortcut: the noise as its means over the texture by reference (sRGB-decoded as the
+/// explosion's beam reads it; read as linear, which its vtex flags suggest, scored worse):
+/// rope 1 premultiplied colour (0.150 0.118 0.064) times its alpha, rope 2 grey and alpha from
+/// tables; the radius noise as its middle.
+fn explode_water_column(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
+    const NUMBER: &[Key] = &[[0.25678, 0.0, 0.0, 0.0], [4.0, 1.0, 0.26715, 0.26715]];
+    const LIFE: &[Key] = &[
+        [0.0, 0.0, 8.357106, 8.357106],
+        [0.119659, 1.0, 1.307876, 1.307876],
+        [0.764598, 1.0, -1.135923, -1.135923],
+        [1.0, 0.0, -4.24806, -4.24806],
+    ];
+    // The radius's scale by control point 5's x (1 while the column rises, 0 by 1 s).
+    const WIDTH: &[Key] = &[
+        [0.0, 0.2, -0.10624, -0.10624],
+        [0.642912, 0.432704, 1.639132, 1.639132],
+        [0.987691, 1.0, 1.64539, 1.64539],
+    ];
+    const CP5: &[Key] = &[
+        [0.0, 1.0, 0.0, 0.0],
+        [0.620093, 1.0, -0.059437, -0.059437],
+        [1.0, 0.0, -2.632223, -2.632223],
+    ];
+    let pts: Vec<([f32; 3], f32, f32)> = water_main(age)
+        .into_iter()
+        .map(|(born, o)| {
+            let n = (born * 60.0).round();
+            let x = (age - born) / 0.3;
+            let a = curve(NUMBER, n).clamp(0.0, 1.0) * curve(LIFE, x).clamp(0.0, 1.0);
+            let r = 10.0 * curve(WIDTH, curve(CP5, born).clamp(0.0, 1.0));
+            ([p0[0] + o[0], p0[1] + o[1], p0[2] + o[2]], a, r)
+        })
+        .collect();
+    const F39: &[Key] = &[
+        [0.0, 0.999, 0.0, 0.0],
+        [0.131016, 0.999, -1.130583, -1.130583],
+        [0.518893, 0.412349, -1.250376, -1.250376],
+        [0.85, 0.1, -0.943345, -0.943345],
+    ];
+    const F40: &[Key] = &[
+        [0.0, 0.999, 0.0, 0.0],
+        [0.436551, 0.999, -0.622215, -0.622215],
+        [0.686009, 0.572155, -2.868092, -2.868092],
+        [0.75, 0.1, -7.378462, -7.378462],
+    ];
+    // By reference 0, 0.05 .. 1: rope 1's alpha; rope 2's premultiplied grey and alpha.
+    const A1: [f32; 21] = [
+        0.7914, 0.7914, 0.7914, 0.7914, 0.7914, 0.7914, 0.7914, 0.7914, 0.7914, 0.7914, 0.7914,
+        0.7914, 0.7914, 0.7914, 0.7914, 0.7613, 0.2452, 0.0937, 0.0268, 0.0044, 0.0,
+    ];
+    const G2: [f32; 21] = [
+        0.0586, 0.0585, 0.0574, 0.0558, 0.054, 0.0523, 0.0485, 0.0435, 0.0384, 0.0329, 0.0272,
+        0.0223, 0.0181, 0.0148, 0.0104, 0.0067, 0.0044, 0.0025, 0.0011, 0.0002, 0.0,
+    ];
+    const A2: [f32; 21] = [
+        0.174, 0.1681, 0.1533, 0.1344, 0.1155, 0.0984, 0.0833, 0.0722, 0.0614, 0.0502, 0.039,
+        0.0295, 0.0218, 0.0159, 0.0104, 0.0067, 0.0044, 0.0025, 0.0011, 0.0002, 0.0,
+    ];
+    let at = |t: &[f32; 21], r: f32| {
+        let x = r.clamp(0.0, 1.0) * 20.0;
+        let k = (x as usize).min(19);
+        t[k] + (t[k + 1] - t[k]) * (x - k as f32)
+    };
+    // The fields hold their last key's value after it.
+    let r1 = 1.0 - curve(F39, age.min(0.85)).clamp(0.0, 1.0);
+    let r2 = 1.0 - curve(F40, age.min(0.75)).clamp(0.0, 1.0);
+    let a1 = at(&A1, r1);
+    let a2 = at(&A2, r2);
+    let rope1 = [0.1495f32, 0.1175, 0.0643].map(|c| c * a1);
+    let rope2 = [244.0f32, 237.0, 192.0].map(|c| crate::vmat::srgb_to_linear(c / 255.0) * 2.0 * at(&G2, r2));
+    for (scale, rgb, alpha) in [(2.0, rope1, a1), (2.1, rope2, a2)] {
+        if alpha <= 0.0 {
+            continue;
+        }
+        for w in pts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let d = [0, 1, 2].map(|i| b.0[i] - a.0[i]);
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            if len < 1e-3 {
+                continue;
+            }
+            let dir = d.map(|c| c / len);
+            for s in 0..4 {
+                let f = (s as f32 + 0.5) / 4.0;
+                let k = (a.1 + (b.1 - a.1) * f) * alpha;
+                out.push(Sprite {
+                    pos: [0, 1, 2].map(|i| a.0[i] + d[i] * f),
+                    size: (a.2 + (b.2 - a.2) * f) * scale,
+                    colour: [rgb[0] * k / alpha, rgb[1] * k / alpha, rgb[2] * k / alpha, 7.0 + 0.9 * k],
+                    axis: [dir[0], dir[1], dir[2], len / 8.0],
+                });
+            }
+        }
+    }
+}
+
 /// ratking_standard_bearer_explode_water_spray.vpcf (a child of water_main): 45 a second for
 /// 0.5 s from the first update, each born at one of water_main's live particles (taken in turn,
 /// C_INIT_CreateFromParentParticles' default) offset (-50 -50 50)..(50 50 75), with velocity
@@ -2297,6 +2405,7 @@ impl System {
                         explode_splash(f(p0), size, age as f32, self.el as u32, out);
                         explode_spray(f(p0), age as f32, self.el as u32, out);
                         explode_froth(f(p0), age as f32, self.el as u32 ^ 0x68e3_1da4, out);
+                        explode_water_column(f(p0), age as f32, out);
                         explode_aoe(f(p0), size, age as f32, out);
                         continue;
                     }
