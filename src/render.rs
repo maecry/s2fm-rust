@@ -2448,11 +2448,30 @@ fn rope_lookup(x: f32, layers: f32) -> f32 {
     if (i.c.a > 15.95) {
         // A water spray (effects::explode_spray): water_splash_shear's frame i.dark from its
         // 4 x 4 atlas (luma taken as sRGB, alpha), alpha blended premultiplied.
+        // Its frame + 100: the banner's froth (effects::explode_froth), its rgb through the
+        // splash's grey lookup (as shape 15) and lit (light + self-illum 0.5).
         if (max(abs(i.q.x), abs(i.q.y)) > 1.0) { discard; }
-        let f = i.dark;
+        let froth = i.dark > 99.5;
+        let f = select(i.dark, i.dark - 100.0, froth);
         let cell = vec2<f32>(f - floor(f / 4.0) * 4.0, floor(f / 4.0));
         let la = textureSampleLevel(shear_t, sky_s, (cell + i.q * vec2<f32>(0.5, -0.5) + 0.5) / 4.0, 0.0).rg;
         let a = la.y * (i.c.a - 16.0) / 0.9;
+        if (froth) {
+            let x = pow(pow(la.x, 2.2) * la.y, 1.0 / 2.2);
+            var p = array<f32, 5>(0.346253, 0.452196, 0.801034, 0.842377, 0.971576);
+            var v = array<f32, 5>(106.0, 128.0, 145.0, 180.0, 236.0);
+            var gb = 0.0;
+            if (x >= p[4]) { gb = v[4]; } else if (x > p[0]) {
+                for (var k = 1; k < 5; k++) {
+                    if (x <= p[k]) { gb = mix(v[k - 1], v[k], (x - p[k - 1]) / (p[k] - p[k - 1])); break; }
+                }
+            }
+            let nv = normalize(g.eye.xyz - i.w);
+            let pr = probe_irr(i.w, nv);
+            let light = select(ambient_sh(), pr.rgb, pr.w >= 0.0)
+                + effect_light_sums(i.w, nv, nv, vec3<f32>(0.04), 1.0, 1.0, false).d;
+            return vec4<f32>(i.c.rgb * pow(gb / 255.0, 2.2) * (light + 0.5) * a, a);
+        }
         return vec4<f32>(i.c.rgb * pow(la.x, 2.2) * a, a);
     }
     if (i.c.a > 14.95) {

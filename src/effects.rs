@@ -1159,6 +1159,51 @@ fn explode_spray(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
     }
 }
 
+/// ratking_standard_bearer_explode_froth.vpcf (a child of the banner's explosion): emitted
+/// for 0.2 s at C_OP_ContinuousEmitter's default rate (100 a second, at most 32 alive) on a
+/// sphere of radius 20 about control point 0 flattened (distance bias [1 1 0.1], z made
+/// positive), thrown out along it at 800..1000 plus up 50..300; Verlet with drag 0.07 and
+/// gravity -980; living 0.2..0.4 s; radius 40..55; rolled at random; white, alpha 1.
+/// C_OP_RenderSprites (shape 16 + 100 on the frame): water_splash_shear fitted to its life,
+/// through the splash's grey lookup, lit (diffuse 1, self-illum 0.5), overbright 1.5, add self
+/// 0.5 (a gain of 1.5), alpha blended, faded by size 0.1 -> 0.3.
+/// shortcut: the emit rate's default (100) not read from particles.dll; the yaw flip left out.
+fn explode_froth(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
+    let dt = 1.0 / 30.0;
+    for k in 0..20u32 {
+        let born = k as f32 / 100.0;
+        let a = age - born;
+        let h = |n: u32| hash(seed ^ k.wrapping_mul(0x9e37_79b9) ^ n.wrapping_mul(0x85eb_ca6b));
+        let life = 0.2 + 0.2 * h(1);
+        if a <= 0.0 || a >= life {
+            continue;
+        }
+        let x = a / life;
+        let (z, ang) = (2.0 * h(2) - 1.0, h(3) * std::f32::consts::TAU);
+        let s = (1.0 - z * z).sqrt();
+        let d = [s * ang.cos(), s * ang.sin(), 0.1 * z.abs()];
+        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-6);
+        let d = d.map(|c| c / l);
+        let v = 800.0 + 200.0 * h(4);
+        let mut p = d.map(|c| c * 20.0);
+        let mut m = [d[0] * v, d[1] * v, d[2] * v + 50.0 + 250.0 * h(5)].map(|c| c * dt);
+        let mut left = a;
+        while left > 0.0 {
+            let step = left.min(dt);
+            let kd = 0.93f32.powf(30.0 * step) * step / dt;
+            m = [0, 1, 2].map(|i| m[i] * kd - if i == 2 { step * step * 980.0 } else { 0.0 });
+            p = [0, 1, 2].map(|i| p[i] + m[i]);
+            left -= step;
+        }
+        out.push(Sprite {
+            pos: [p0[0] + p[0], p0[1] + p[1], p0[2] + p[2]],
+            size: 40.0 + 15.0 * h(6),
+            colour: [2.25, 2.25, 2.25, 16.0 + 0.9],
+            axis: [h(7) * std::f32::consts::TAU, 0.0, 0.0, 100.0 + (x * 16.0).min(15.0).floor()],
+        });
+    }
+}
+
 /// ratking_standard_bearer_explode_aoe.vpcf (a child of the banner's explosion): 52 particles
 /// at once on an even ring wave of 50 an orbit, 1 over control point 0, from radius 0.2 times
 /// control point 1's x (`size`) thrown out at 8 times it, drag 0.11, held within `size` of
@@ -1715,7 +1760,7 @@ fn nibble_glow(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
 /// the light there; faded by size on screen from axis.x to axis.y when axis.y is set, its
 /// texture at UV scale axis.w, 0 taken as 1), 17 and 18 the explosion aoe's upright added
 /// rope steps (`explode_aoe`: half the step in axis.xyz, half width `size`), 16 + 0.9 alpha a water spray facing the camera
-/// (`explode_spray`: as 15, water_splash_shear's frames), 15 + 0.9 alpha a water splash facing the camera
+/// (`explode_spray`: as 15, water_splash_shear's frames; its frame + 100 the lit froth, `explode_froth`), 15 + 0.9 alpha a water splash facing the camera
 /// (`explode_splash`: rolled by axis.x, its frame axis.w, colour unpremultiplied), 13 + 0.9 alpha and 14 + 0.9 alpha the cast
 /// spiral's upright rope steps (`cast_spiral`: half the step in axis.xyz, half width `size`,
 /// colour unpremultiplied, axis.w packed), 12 + 0.9 alpha a water streak along `axis.xyz`
@@ -2234,6 +2279,7 @@ impl System {
                         explode_streaks(f(p0), size, age as f32, self.el as u32, out);
                         explode_splash(f(p0), size, age as f32, self.el as u32, out);
                         explode_spray(f(p0), age as f32, self.el as u32, out);
+                        explode_froth(f(p0), age as f32, self.el as u32 ^ 0x68e3_1da4, out);
                         explode_aoe(f(p0), size, age as f32, out);
                         continue;
                     }
