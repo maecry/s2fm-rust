@@ -100,9 +100,6 @@ fn lifetime(k: Kind) -> f64 {
     }
 }
 
-/// Tracer speed, inches per second.
-const TRACER_SPEED: f64 = 12000.0;
-
 pub struct System {
     pub file: String,
     pub kind: Kind,
@@ -2183,33 +2180,38 @@ impl System {
                     });
                 }
                 Kind::Tracer => {
-                    let Some(p1) = self.point(doc, ch, 1, t) else {
+                    // The weapon tracers (ratking_tracer, kelvin_bullet_tracer, haze_tracer)
+                    // lock their particles to control point 0 (C_OP_PositionLock) and draw their
+                    // trails as ropes through the points it leaves behind (ratking_tracer_trail:
+                    // 20 a second living 0.2 times 0.6, radius 5..7 times the parent's 0.75..1.5
+                    // shrinking to 0 over its life; added, overbright 4, its texture a gradient
+                    // across, black, white over 0.44..0.51, black, mean 0.35): the game flies the
+                    // point from muzzle to target. Held still, nothing shows but the muzzle's
+                    // bits; there is no muzzle-to-target beam.
+                    // shortcut: kelvin's and haze's trails drawn as ratking's in their hero's
+                    // colour; the muzzle bits (ratking's 35..45 glow streak from 0.04 s, kelvin's
+                    // glow and ice model, haze's teardrop) and the trail smoke left out.
+                    let life = 0.12;
+                    let n = 8;
+                    let at = |j: usize| {
+                        let tj = (t - life * j as f64 / n as f64).max(start);
+                        self.point(doc, ch, 0, tj).map(f)
+                    };
+                    let (Some(mut a), true) = (at(0), stop.is_none_or(|e| t <= e + life)) else {
                         continue;
                     };
-                    let d: Vec<f64> = (0..3).map(|k| p1[k] - p0[k]).collect();
-                    let len = d.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-6);
-                    let flight = len / TRACER_SPEED;
-                    if age > flight + lifetime(Kind::Tracer) {
-                        continue;
+                    // Shape 1's profile across averages 0.5.
+                    let k = 4.0 * 0.35 / 0.5;
+                    for j in 1..=n {
+                        let Some(b) = at(j) else { break };
+                        let d = [0, 1, 2].map(|i| a[i] - b[i]);
+                        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                        if len > 1e-3 {
+                            let w = 6.0 * (1.0 - (j as f32 - 0.5) / n as f32);
+                            trail(a, d, len, 0.0, w, [c[0] * k, c[1] * k, c[2] * k], out);
+                        }
+                        a = b;
                     }
-                    // The streak's head, and its tail 120 inches behind (not before the muzzle).
-                    let head = (age * TRACER_SPEED).min(len);
-                    let tail = (head - 120.0).max(0.0);
-                    let mid = (head + tail) / 2.0;
-                    let at = |s: f64| {
-                        std::array::from_fn::<f32, 3, _>(|k| (p0[k] + d[k] / len * s) as f32)
-                    };
-                    out.push(Sprite {
-                        pos: at(mid),
-                        size: 1.5,
-                        colour: [c[0] * 12.0, c[1] * 12.0, c[2] * 12.0, 1.0],
-                        axis: [
-                            (d[0] / len) as f32,
-                            (d[1] / len) as f32,
-                            (d[2] / len) as f32,
-                            ((head - tail) / 2.0) as f32,
-                        ],
-                    });
                 }
                 Kind::Muzzle => {
                     let life = lifetime(Kind::Muzzle);
