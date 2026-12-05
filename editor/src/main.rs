@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 //! s2fm-editor: a Source 2 Filmmaker-style editor for shot descriptions.
 //! Layout and colours follow S2FM (sampled from its window); it edits `shot.json` and builds
 //! the session with `s2fm::shot`, which SFM then opens and renders.
@@ -8,6 +10,8 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2,
 };
 mod map;
+mod preview;
+mod project;
 
 use s2fm::bake::{Clip, Glb, Joint, pose};
 use s2fm::dmx;
@@ -29,14 +33,10 @@ const SECTION: Color32 = rgb(0x28282d);
 const PICTURE: Color32 = rgb(0x3e3e6b);
 const SHOT_BAR: Color32 = rgb(0xeec94b);
 const SHOT_BLOCK: Color32 = rgb(0x3f3d7d);
-const SOUND: Color32 = rgb(0x2b342b);
-const OVERLAY: Color32 = rgb(0x372d28);
 const SPLITTER: Color32 = rgb(0x242425);
-const ACTIVE_TAB: Color32 = rgb(0x394147);
-const PROC_BUTTON: Color32 = rgb(0x64625d);
-const PROC_HEAD: Color32 = rgb(0x584e44);
-const TEXT: Color32 = rgb(0xc8c8c8);
-const DIM: Color32 = rgb(0x8a8a8a);
+const ACTIVE_TAB: Color32 = rgb(0x344c57);
+const TEXT: Color32 = rgb(0xd4dade);
+const DIM: Color32 = rgb(0x9ca6ac);
 const MODEL: Color32 = rgb(0x5fae4e);
 const PARTICLE: Color32 = rgb(0xc8483c);
 const CLIP: Color32 = rgb(0x4e6f8e);
@@ -64,6 +64,14 @@ fn main() -> eframe::Result {
                     app.set_assets(PathBuf::from(t));
                 }
             }
+            p if Path::new(p)
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("s2fm")) =>
+            {
+                if let Err(e) = app.open_project(PathBuf::from(p)) {
+                    app.status = e;
+                }
+            }
             p => app.open(PathBuf::from(p)),
         }
     }
@@ -71,7 +79,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1600.0, 950.0])
-            .with_title("Source Filmmaker"),
+            .with_title("S2FM Editor"),
         depth_buffer: 32,
         ..Default::default()
     };
@@ -327,7 +335,9 @@ fn tracking(shot: &Shot, count: usize) -> serde_json::Value {
                 .iter()
                 .map(|h| {
                     let (p, _) = place(h, t);
-                    let d = view.as_ref().map(|v| (v, sub([p[0], p[1], p[2] + HEAD], v.eye)));
+                    let d = view
+                        .as_ref()
+                        .map(|v| (v, sub([p[0], p[1], p[2] + HEAD], v.eye)));
                     match d.map(|(v, d)| (v, d, dot(d, v.f))) {
                         Some((v, d, z)) if z > 0.0 => {
                             let r = |x: f64| (x * 1e5).round() / 1e5;
@@ -351,6 +361,9 @@ fn tracking(shot: &Shot, count: usize) -> serde_json::Value {
 
 struct Editor {
     shot: Shot,
+    project: Option<project::Project>,
+    project_index: usize,
+    recent_project: Option<PathBuf>,
     draft: Option<Draft>,
     /// Where the viewport drew the shot camera last frame.
     view_rect: Rect,
@@ -360,6 +373,8 @@ struct Editor {
     game: Option<PathBuf>,
     assets: Option<PathBuf>,
     browser: Browser,
+    index_job: Option<std::sync::mpsc::Receiver<(Browser, String)>>,
+    index_ready: bool,
     bottom_tab: usize,
     rigs: HashMap<PathBuf, Result<Rig, String>>,
     t: f64,
@@ -367,8 +382,12 @@ struct Editor {
     sel: Sel,
     left_tab: usize,
     vp_tab: usize,
-    tl_mode: usize,
+    preview: Option<preview::Viewport>,
+    preview_stale: bool,
+    export: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    mouse_look: bool,
     work: bool,
+    work_fov: f64,
     orbit: [f64; 3],
     target: [f64; 3],
     dirty: bool,
@@ -389,6 +408,9 @@ impl Default for Editor {
                 duration: 5.0,
                 ..Default::default()
             },
+            project: None,
+            project_index: 0,
+            recent_project: None,
             draft: None,
             view_rect: Rect::NOTHING,
             path: None,
@@ -397,6 +419,8 @@ impl Default for Editor {
             game: None,
             assets: None,
             browser: Browser::default(),
+            index_job: None,
+            index_ready: false,
             bottom_tab: 0,
             rigs: HashMap::new(),
             t: 0.0,
@@ -404,8 +428,12 @@ impl Default for Editor {
             sel: Sel::None,
             left_tab: 1,
             vp_tab: 0,
-            tl_mode: 0,
+            preview: None,
+            preview_stale: false,
+            export: None,
+            mouse_look: false,
             work: false,
+            work_fov: 60.0,
             orbit: [-2.35, 0.35, 700.0],
             target: [0.0, 0.0, 40.0],
             dirty: false,
@@ -425,28 +453,71 @@ impl Editor {
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
     }
 
+    fn shot_label(&self) -> String {
+        self.project_shot_name()
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                self.path.as_deref().and_then(Path::file_stem).map_or_else(
+                    || "Untitled shot".into(),
+                    |n| n.to_string_lossy().into_owned(),
+                )
+            })
+    }
+
     fn open(&mut self, path: PathBuf) {
         match std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
             .and_then(|s| Shot::parse(&s))
         {
             Ok(s) => {
-                self.shot = s;
-                self.status = format!("Opened {}", path.display());
-                self.path = Some(path);
-                self.rigs.clear();
-                self.sel = Sel::None;
-                self.t = 0.0;
-                self.dirty = false;
+                if !self.can_switch() {
+                    return;
+                }
+                self.project = None;
+                self.load_shot(path, s);
             }
             Err(e) => self.status = format!("{}: {e}", path.display()),
         }
     }
 
+    fn load_shot(&mut self, path: PathBuf, s: Shot) {
+        self.playing = false;
+        self.shot = s;
+        self.preview = None;
+        self.preview_stale = false;
+        self.vp_tab = 1;
+        self.work = false;
+        self.status = format!("Opened {}", path.display());
+        self.path = Some(path);
+        self.rigs.clear();
+        self.sel = Sel::None;
+        self.t = 0.0;
+        if self.shot.camera.is_none() {
+            self.frame_subject();
+        }
+        self.dirty = false;
+    }
+
     fn save(&mut self, path: PathBuf) {
-        let text = serde_json::to_string_pretty(&self.shot).unwrap_or_default() + "\n";
+        let mut shot = self.shot.clone();
+        if self.path.as_ref() != Some(&path) {
+            let base = std::path::absolute(self.base()).unwrap_or_else(|_| self.base());
+            for hero in &mut shot.heroes {
+                if let Some(name) = &mut hero.gltf
+                    && Path::new(name).is_relative()
+                {
+                    *name = base.join(&*name).to_string_lossy().into_owned();
+                }
+            }
+        }
+        let text = serde_json::to_string_pretty(&shot).unwrap_or_default() + "\n";
         match std::fs::write(&path, text) {
             Ok(()) => {
+                if self.path.as_ref() != Some(&path) {
+                    self.project = None;
+                    self.shot = shot;
+                    self.rigs.clear();
+                }
                 self.status = format!("Saved {}", path.display());
                 self.path = Some(path);
                 self.dirty = false;
@@ -474,6 +545,7 @@ impl Editor {
                 {
                     self.set_game(g.to_path_buf());
                 }
+                self.preview = None;
                 self.template = Some(path);
                 self.remember();
             }
@@ -569,6 +641,7 @@ impl Editor {
 
     fn mark(&mut self) {
         self.dirty = true;
+        self.preview_stale = self.preview.is_some();
     }
 }
 
@@ -629,14 +702,19 @@ fn num(ui: &mut egui::Ui, label: &str, v: &mut f64, speed: f64) -> bool {
 impl Editor {
     fn menu(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
+            self.project_menu(ui);
             ui.menu_button("File", |ui| {
-                if ui.button("New").clicked() {
+                if ui.button("New shot").clicked() && self.can_switch() {
                     *self = Editor {
+                        recent_project: self.recent_project.take(),
                         template: self.template.take(),
                         sets: std::mem::take(&mut self.sets),
                         game: self.game.take(),
                         assets: self.assets.take(),
                         browser: std::mem::take(&mut self.browser),
+                        index_job: self.index_job.take(),
+                        index_ready: self.index_ready,
+                        export: self.export.take(),
                         ..Default::default()
                     };
                     ui.close();
@@ -676,6 +754,22 @@ impl Editor {
                         .pick_file()
                     {
                         self.set_template(p);
+                    }
+                    ui.close();
+                }
+                if ui.add_enabled(self.export.is_none() && self.template.is_some() && self.assets.is_some(), egui::Button::new("Export rendered frames...")).clicked() {
+                    if let (Some(template), Some(assets), Some(dir)) = (self.template.clone(), self.assets.clone(),
+                        rfd::FileDialog::new().set_title("Export rendered frames to folder").pick_folder()) {
+                        let occupied = std::fs::read_dir(&dir).is_ok_and(|mut entries| entries.any(|e|
+                            e.is_ok_and(|f| { let n=f.file_name(); let n=n.to_string_lossy();
+                                n.strip_prefix("test").and_then(|s| s.strip_suffix(".jpeg")).is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) })));
+                        if !occupied || rfd::MessageDialog::new().set_title("Replace rendered frames?")
+                            .set_description("This folder already contains rendered frames. Replace matching frames?")
+                            .set_buttons(rfd::MessageButtons::YesNo).show() == rfd::MessageDialogResult::Yes {
+                            self.preview = None;
+                            self.status = format!("Exporting to {}", dir.display());
+                            self.export = Some(preview::export(template, self.base(), self.shot.clone(), assets, dir, ui.ctx().clone()));
+                        }
                     }
                     ui.close();
                 }
@@ -738,10 +832,7 @@ impl Editor {
                     ui.close();
                 }
                 ui.separator();
-                for (k, l) in ["Element Viewer", "Animation Set Editor"]
-                    .iter()
-                    .enumerate()
-                {
+                for (k, l) in ["Shot JSON", "Scene"].iter().enumerate() {
                     if ui.radio(self.left_tab == k, *l).clicked() {
                         self.left_tab = k;
                         ui.close();
@@ -800,39 +891,8 @@ impl Editor {
     }
 
     fn left(&mut self, ui: &mut egui::Ui) {
-        tabs(
-            ui,
-            &["Element Viewer", "Animation Set Editor"],
-            &mut self.left_tab,
-        );
-        let name = self
-            .path
-            .as_ref()
-            .and_then(|p| p.file_stem())
-            .map_or("shot1".into(), |s| s.to_string_lossy().into_owned());
-        let r = header(ui, 24.0, VP_HEAD);
-        let p = ui.painter();
-        p.text(
-            r.left_center() + vec2(8.0, 0.0),
-            Align2::LEFT_CENTER,
-            "+",
-            FontId::proportional(16.0),
-            TEXT,
-        );
-        p.text(
-            r.center(),
-            Align2::CENTER_CENTER,
-            &name,
-            FontId::proportional(12.0),
-            TEXT,
-        );
-        p.text(
-            r.right_center() - vec2(8.0, 0.0),
-            Align2::RIGHT_CENTER,
-            "⚙",
-            FontId::proportional(13.0),
-            DIM,
-        );
+        tabs(ui, &["Shot JSON", "Scene"], &mut self.left_tab);
+        let name = self.shot_label();
         if self.left_tab == 0 {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let v = serde_json::to_value(&self.shot).unwrap_or_default();
@@ -856,94 +916,42 @@ impl Editor {
                 .enumerate()
                 .map(|(i, p)| (Sel::Particle(i), p.animset.clone(), PARTICLE)),
         );
-        // S2FM: the set list on the left, the Procedural column on its right.
-        let top = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 300.0));
-        ui.allocate_rect(top, Sense::hover());
-        let split = top.right() - 106.0;
-        ui.painter().rect_filled(
-            Rect::from_min_max(pos2(split - 2.0, top.top()), pos2(split, top.bottom())),
-            0.0,
-            SPLITTER,
-        );
-        let mut list = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(Rect::from_min_max(top.min, pos2(split - 2.0, top.bottom()))),
-        );
-        for (s, label, icon) in rows {
-            let ui = &mut list;
-            let (r, resp) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::click());
-            if resp.clicked() {
-                self.sel = s;
-            }
-            let p = ui.painter();
-            if self.sel == s {
-                p.rect_filled(r, 0.0, ACTIVE_TAB);
-            } else if resp.hovered() {
-                p.rect_filled(r, 0.0, rgb(0x303031));
-            }
-            let y = r.center().y;
-            p.text(
-                pos2(r.left() + 6.0, y),
-                Align2::LEFT_CENTER,
-                "👁",
-                FontId::proportional(11.0),
-                DIM,
-            );
-            p.text(
-                pos2(r.left() + 24.0, y),
-                Align2::LEFT_CENTER,
-                "▸",
-                FontId::proportional(11.0),
-                DIM,
-            );
-            p.rect_filled(
-                Rect::from_center_size(pos2(r.left() + 42.0, y), vec2(9.0, 9.0)),
-                1.0,
-                icon,
-            );
-            p.text(
-                pos2(r.left() + 54.0, y),
-                Align2::LEFT_CENTER,
-                label,
-                FontId::proportional(12.0),
-                TEXT,
-            );
-        }
-        let mut col = ui.new_child(
-            egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(split, top.top()), top.max)),
-        );
-        let r = header(&mut col, 20.0, PROC_HEAD);
-        col.painter().text(
-            r.center(),
-            Align2::CENTER_CENTER,
-            "Procedural",
-            FontId::proportional(11.0),
-            TEXT,
-        );
-        let t = self.t;
-        let mut act = None;
-        for b in [
-            "Default", "Zero", "Half", "One", "Playhead", "In", "Out", "Paste", "Drop", "Jitter",
-            "Smooth", "Stagger",
-        ] {
-            // Only the presets that map to a shot description edit are live.
-            let live = matches!(b, "Default" | "Playhead" | "In" | "Out");
-            let btn = egui::Button::new(egui::RichText::new(b).size(11.0))
-                .fill(PROC_BUTTON)
-                .corner_radius(0.0)
-                .min_size(vec2(104.0, 18.0));
-            if col.add_enabled(live, btn).clicked() {
-                act = Some(b);
-            }
-        }
-        let mut amount = 0.5f32;
-        col.add(egui::Slider::new(&mut amount, 0.0..=1.0).show_value(false));
-        if let Some(a) = act {
-            self.preset(a, t);
-        }
-        ui.add_space(6.0);
-        egui::ScrollArea::vertical().show(ui, |ui| self.properties(ui));
+        ui.heading(name.as_str());
+        egui::ScrollArea::vertical()
+            .id_salt("scene_sets")
+            .max_height((ui.available_height() * 0.42).max(64.0))
+            .show(ui, |ui| {
+                for (selection, label, color) in rows {
+                    let text = egui::RichText::new(label).color(color);
+                    if ui.selectable_label(self.sel == selection, text).clicked() {
+                        self.sel = selection;
+                    }
+                }
+            });
+
+        ui.separator();
+        ui.heading("Inspector");
+        egui::ScrollArea::vertical()
+            .id_salt("inspector")
+            .show(ui, |ui| {
+                self.properties(ui);
+                if matches!(self.sel, Sel::Hero(_) | Sel::Particle(_)) {
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Reset placement").clicked() {
+                            self.preset("Default", self.t);
+                        }
+                        if ui.button("Set start at playhead").clicked() {
+                            self.preset("In", self.t);
+                        }
+                        if matches!(self.sel, Sel::Particle(_))
+                            && ui.button("Set end at playhead").clicked()
+                        {
+                            self.preset("Out", self.t);
+                        }
+                    });
+                }
+            });
     }
 
     /// Default resets placement; Playhead moves the selection's start (or current clip) to
@@ -1089,12 +1097,122 @@ impl Editor {
         }
     }
 
+    fn using_work_camera(&self) -> bool {
+        self.work || (self.vp_tab == 0 && self.shot.camera.is_none())
+    }
+
+    fn work_view(&self) -> View {
+        let [yaw, pitch, dist] = self.orbit;
+        let offset = [
+            pitch.cos() * yaw.cos(),
+            pitch.cos() * yaw.sin(),
+            pitch.sin(),
+        ];
+        let eye = std::array::from_fn(|i| self.target[i] + dist * offset[i]);
+        View::new(eye, self.target, self.work_fov)
+    }
+
+    fn frame_subject(&mut self) {
+        let hero_centre = |hero: &Hero| {
+            let (mut at, _) = place(hero, self.t);
+            at[2] += HEAD * 0.5;
+            at
+        };
+        let at = match self.sel {
+            Sel::Hero(i) => self.shot.heroes.get(i).map(hero_centre),
+            Sel::Particle(i) => self
+                .shot
+                .particles
+                .get(i)
+                .map(|p| p.position.unwrap_or_default()),
+            Sel::Camera => self.shot.camera.as_ref().map(|c| c.position),
+            Sel::None => self.shot.heroes.first().map(hero_centre),
+        };
+        if let Some(at) = at {
+            self.target = at;
+            self.orbit[2] = HEAD * 4.0;
+        }
+    }
+
+    fn navigate(&mut self, ui: &egui::Ui, response: &egui::Response, rect: Rect) {
+        use egui::{Key, PointerButton as Mouse};
+        let fly = self.mouse_look;
+        let d = response.drag_delta();
+        if fly {
+            let eye = self.work_view().eye;
+            let motion = ui.input(|i| i.pointer.motion().unwrap_or_else(|| i.pointer.delta()));
+            self.orbit[0] -= f64::from(motion.x) * 0.003;
+            self.orbit[1] = (self.orbit[1] + f64::from(motion.y) * 0.003).clamp(-1.55, 1.55);
+            let view = self.work_view();
+            let (forward, right, up, step) = ui.input(|i| {
+                let axis = |a, b| i.key_down(a) as i32 as f64 - i.key_down(b) as i32 as f64;
+                let speed = if i.modifiers.shift { 1200.0 } else { 300.0 };
+                (
+                    axis(Key::W, Key::S),
+                    axis(Key::D, Key::A),
+                    axis(Key::E, Key::Q),
+                    speed * f64::from(i.stable_dt.min(0.05)),
+                )
+            });
+            let movement = norm(std::array::from_fn(|i| {
+                view.f[i] * forward + view.r[i] * right + if i == 2 { up } else { 0.0 }
+            }));
+            self.target =
+                std::array::from_fn(|i| eye[i] + movement[i] * step + view.f[i] * self.orbit[2]);
+            ui.ctx().request_repaint();
+        } else if response.dragged_by(Mouse::Middle) {
+            let view = self.work_view();
+            let scale = 2.0 * self.orbit[2] * view.tan / f64::from(rect.width().max(1.0));
+            for i in 0..3 {
+                self.target[i] +=
+                    scale * (-f64::from(d.x) * view.r[i] + f64::from(d.y) * view.u[i]);
+            }
+        } else if response.dragged_by(Mouse::Primary) {
+            self.orbit[0] -= f64::from(d.x) * 0.005;
+            self.orbit[1] = (self.orbit[1] + f64::from(d.y) * 0.005).clamp(-1.55, 1.55);
+        }
+        if response.hovered() && !fly {
+            if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(Key::F)) {
+                self.frame_subject();
+            }
+            let scroll = ui.input(|i| f64::from(i.smooth_scroll_delta.y));
+            self.orbit[2] = (self.orbit[2] * (-scroll * 0.002).exp()).clamp(2.0, 20000.0);
+        }
+    }
+
     fn viewport(&mut self, ui: &mut egui::Ui) {
-        tabs(
-            ui,
-            &["Primary Viewport", "Secondary Viewport"],
-            &mut self.vp_tab,
-        );
+        if self.path.is_none()
+            && !self.dirty
+            && self.shot.heroes.is_empty()
+            && self.shot.camera.is_none()
+            && self.shot.particles.is_empty()
+            && self.draft.is_none()
+            && self.recent_project.is_some()
+        {
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() * 0.24);
+                ui.heading("Film projects");
+                if let Some(path) = self.recent_project.clone()
+                    && ui
+                        .button(format!(
+                            "Open {}",
+                            path.file_stem().unwrap_or_default().to_string_lossy()
+                        ))
+                        .clicked()
+                    && let Err(e) = self.open_project(path)
+                {
+                    self.status = e;
+                }
+                if ui.button("Open another project...").clicked() {
+                    self.pick_project();
+                }
+                if ui.button("Edit untitled shot").clicked() {
+                    self.recent_project = None;
+                }
+            });
+            return;
+        }
+        tabs(ui, &["Layout", "Rendered"], &mut self.vp_tab);
         let r = header(ui, 22.0, VP_HEAD);
         let p = ui.painter();
         let tc = timecode(self.t);
@@ -1112,13 +1230,7 @@ impl Editor {
             FontId::monospace(12.0),
             TEXT,
         );
-        let title = format!(
-            "{} / shot1",
-            self.path
-                .as_ref()
-                .and_then(|p| p.file_stem())
-                .map_or("session".into(), |s| s.to_string_lossy())
-        );
+        let title = self.shot_label();
         p.text(
             r.center(),
             Align2::CENTER_CENTER,
@@ -1131,39 +1243,138 @@ impl Editor {
         ui.painter().rect_filled(area, 0.0, Color32::BLACK);
         let w = area.width().min(area.height() * 16.0 / 9.0);
         let view_rect = Rect::from_center_size(area.center(), vec2(w, w * 9.0 / 16.0));
-        if self.work || self.vp_tab == 1 {
-            if resp.dragged() {
-                let d = resp.drag_delta();
-                self.orbit[0] -= d.x as f64 * 0.01;
-                self.orbit[1] = (self.orbit[1] + d.y as f64 * 0.01).clamp(-1.5, 1.5);
+        let start_look = resp.contains_pointer()
+            && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary));
+        if start_look && !self.mouse_look {
+            if !self.using_work_camera() {
+                let cam = if self.vp_tab == 1 {
+                    self.preview.as_ref().and_then(|v| v.camera)
+                } else {
+                    None
+                };
+                if let Some(cam) = cam {
+                    self.work_fov = cam.hfov;
+                    let f = s2fm::bake::rotate(cam.orientation, [1.0, 0.0, 0.0]);
+                    self.orbit[0] = (-f[1]).atan2(-f[0]);
+                    self.orbit[1] = (-f[2]).clamp(-1.0, 1.0).asin();
+                    self.target = std::array::from_fn(|i| cam.position[i] + f[i] * self.orbit[2]);
+                } else if let Some(cam) = &self.shot.camera {
+                    self.work_fov = cam.fov.unwrap_or(50.0);
+                    let f = norm(sub(cam.look_at, cam.position));
+                    self.orbit[0] = (-f[1]).atan2(-f[0]);
+                    self.orbit[1] = (-f[2]).clamp(-1.0, 1.0).asin();
+                    self.target = std::array::from_fn(|i| cam.position[i] + f[i] * self.orbit[2]);
+                }
             }
-            if resp.hovered() {
-                let s = ui.input(|i| i.smooth_scroll_delta.y) as f64;
-                self.orbit[2] = (self.orbit[2] * (1.0 - s * 0.002)).clamp(20.0, 20000.0);
-            }
+            self.work = true;
+            self.mouse_look = true;
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CursorGrab(
+                    egui::CursorGrab::Confined,
+                ));
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CursorVisible(false));
+        }
+        if self.mouse_look
+            && ui.input(|i| {
+                !i.focused
+                    || !i.pointer.button_down(egui::PointerButton::Secondary)
+                    || i.key_pressed(egui::Key::Escape)
+            })
+        {
+            self.mouse_look = false;
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::None));
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
+        }
+        if resp.hovered()
+            && !self.using_work_camera()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.input(|i| i.key_pressed(egui::Key::F))
+        {
+            self.work = true;
+        }
+        if self.using_work_camera() {
+            self.navigate(ui, &resp, view_rect);
         }
         // Assets dragged from the Asset Browser drop into the shot.
         if let Some(p) = resp.dnd_release_payload::<String>() {
             self.use_asset(&p);
         }
         self.view_rect = view_rect;
-        self.scene(ui, view_rect);
+        if self.vp_tab == 1 {
+            self.rendered_view(ui, view_rect);
+        } else {
+            self.scene(ui, view_rect);
+        }
         self.transport(ui);
+    }
+
+    fn rendered_view(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let camera = self.work.then(|| {
+            let view = self.work_view();
+            s2fm::timeline::Cam {
+                position: view.eye,
+                orientation: shot::look(view.eye, self.target),
+                hfov: self.work_fov,
+            }
+        });
+        if self.export.is_some() {
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "Exporting shot frames...",
+                FontId::proportional(14.0),
+                TEXT,
+            );
+            return;
+        }
+        if self.preview.is_none() {
+            if let (Some(template), Some(assets)) = (&self.template, &self.assets) {
+                self.preview = Some(preview::Viewport::load(
+                    template.clone(),
+                    assets.clone(),
+                    self.base(),
+                    self.shot.clone(),
+                    ui.ctx().clone(),
+                ));
+                self.preview_stale = false;
+            }
+        }
+        let loading = if let Some(preview) = &mut self.preview {
+            preview.update(self.t, camera, ui.ctx());
+            if let Some(image) = &preview.image {
+                let size = image.resolution_vec2();
+                let scale = (rect.width() / size.x).min(rect.height() / size.y);
+                ui.painter().image(
+                    image.id(),
+                    Rect::from_center_size(rect.center(), size * scale),
+                    Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                return;
+            }
+            preview.error.as_deref().unwrap_or(preview.stage)
+        } else {
+            "Set a template and assets folder to render this shot."
+        };
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            loading,
+            FontId::proportional(14.0),
+            TEXT,
+        );
     }
 
     fn scene(&mut self, ui: &egui::Ui, rect: Rect) {
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 0.0, rgb(0x15171c));
         let cam = self.shot.camera.clone();
-        let work = self.work || self.vp_tab == 1 || cam.is_none();
+        let work = self.using_work_camera();
         let view = if work {
-            let [yaw, pitch, dist] = self.orbit;
-            let eye = [
-                self.target[0] + dist * pitch.cos() * yaw.cos(),
-                self.target[1] + dist * pitch.cos() * yaw.sin(),
-                self.target[2] + dist * pitch.sin(),
-            ];
-            View::new(eye, self.target, 60.0)
+            self.work_view()
         } else {
             let c = cam.clone().unwrap_or(Camera {
                 position: [0.0; 3],
@@ -1329,8 +1540,12 @@ impl Editor {
         let r = header(ui, 28.0, VP_TOOLS);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(6.0, 3.0))));
         child.horizontal_centered(|ui| {
-            for icon in ["↖", "✥", "⟲", "⤢"] {
-                ui.add(egui::Button::new(icon).frame(false));
+            if self.vp_tab == 1 && (self.preview_stale || self.preview.as_ref().is_some_and(|p| p.error.is_some()))
+                && ui.button("Refresh scene").clicked() { self.preview = None; }
+            if self.using_work_camera() && ui.button("Frame (F)")
+                .on_hover_text("Frame selection or first actor. Left drag orbits, middle drag pans, wheel zooms. Hold right mouse to look and fly with WASD, Q/E and Shift.")
+                .clicked() {
+                self.frame_subject();
             }
             let mid = ui.available_width() / 2.0 - 110.0;
             ui.add_space(mid.max(0.0));
@@ -1354,7 +1569,7 @@ impl Editor {
                 ui.add(egui::Button::new("⚙").frame(false));
                 egui::ComboBox::from_id_salt("vpcam")
                     .width(110.0)
-                    .selected_text(if self.work { "Work Camera" } else { "camera1" })
+                    .selected_text(if self.using_work_camera() { "Work Camera" } else { "camera1" })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.work, false, "camera1");
                         ui.selectable_value(&mut self.work, true, "Work Camera");
@@ -1364,24 +1579,16 @@ impl Editor {
     }
 
     fn timeline(&mut self, ui: &mut egui::Ui) {
-        let r = header(ui, 26.0, TL_TOOLS);
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(6.0, 2.0))));
-        child.horizontal_centered(|ui| {
-            for (k, l) in ["Clip Editor", "Motion Editor", "Graph Editor"]
-                .iter()
-                .enumerate()
-            {
-                if ui.selectable_label(self.tl_mode == k, *l).clicked() {
-                    self.tl_mode = k;
-                }
-            }
-        });
         let lens: Vec<Vec<f64>> = (0..self.shot.heroes.len())
             .map(|i| {
                 let h = self.shot.heroes[i].clone();
                 h.clips
                     .iter()
-                    .map(|c| self.clip_len(h.gltf.as_deref(), &c.clip))
+                    .map(|c| {
+                        c.until
+                            .map(|end| (end - c.at).max(0.0))
+                            .unwrap_or_else(|| self.clip_len(h.gltf.as_deref(), &c.clip))
+                    })
                     .collect()
             })
             .collect();
@@ -1450,7 +1657,7 @@ impl Editor {
         painter.text(
             block.left_top() + vec2(4.0, 8.0),
             Align2::LEFT_TOP,
-            format!("shot1\nscale 1.00  offset 0.00  duration {dur:.2}"),
+            format!("{}   {dur:.2} s", self.shot_label()),
             FontId::proportional(11.0),
             TEXT,
         );
@@ -1483,7 +1690,11 @@ impl Editor {
                 }
                 if resp.dragged() {
                     let c = &mut self.shot.heroes[i].clips[k];
-                    c.at = (c.at + (resp.drag_delta().x / pps) as f64).max(0.0);
+                    let new_start = (c.at + (resp.drag_delta().x / pps) as f64).max(0.0);
+                    if let Some(end) = &mut c.until {
+                        *end += new_start - c.at;
+                    }
+                    c.at = new_start;
                     self.mark();
                 }
                 let sel = self.sel == Sel::Hero(i);
@@ -1495,7 +1706,7 @@ impl Editor {
                     StrokeKind::Inside,
                 );
                 let clip = &self.shot.heroes[i].clips[k].clip;
-                painter.text(
+                painter.with_clip_rect(b.intersect(area)).text(
                     b.left_center() + vec2(4.0, 0.0),
                     Align2::LEFT_CENTER,
                     format!("{name}: {}", clip.rsplit('/').next().unwrap_or(clip)),
@@ -1543,24 +1754,6 @@ impl Editor {
                 TEXT,
             );
             y += 22.0;
-        }
-        for (name, tracks, fill) in [
-            ("Sound", &["Dialog", "Music", "Effects"][..], SOUND),
-            ("Overlay", &["Effects"][..], OVERLAY),
-        ] {
-            section(&mut y, name);
-            for t in tracks {
-                let row = Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), 20.0));
-                painter.rect_filled(row, 0.0, fill);
-                painter.text(
-                    row.left_center() + vec2(8.0, 0.0),
-                    Align2::LEFT_CENTER,
-                    format!("{t}  [0 items]"),
-                    FontId::proportional(11.0),
-                    DIM,
-                );
-                y += 21.0;
-            }
         }
         let x = sx(self.t);
         painter.line_segment(
@@ -1701,6 +1894,7 @@ fn matching(files: &[String], filter: &str) -> Vec<usize> {
 /// Paths the editor remembers between runs, next to its executable.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Config {
+    recent_project: Option<PathBuf>,
     template: Option<PathBuf>,
     game: Option<PathBuf>,
     assets: Option<PathBuf>,
@@ -1733,6 +1927,34 @@ fn find_glbs(dir: &Path, rel: &str, out: &mut Vec<(String, String)>) {
             out.push((r, p.to_string_lossy().replace('\\', "/")));
         }
     }
+}
+
+fn game_vpk(dir: &Path) -> Option<PathBuf> {
+    [dir.join("citadel/pak01_dir.vpk"), dir.join("pak01_dir.vpk")]
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+fn game_files(dir: &Path) -> Result<Vec<String>, String> {
+    let vpk = game_vpk(dir).ok_or_else(|| format!("{}: missing pak01_dir.vpk", dir.display()))?;
+    let data = std::fs::read(&vpk).map_err(|e| format!("{}: {e}", vpk.display()))?;
+    let mut files = s2fm::vpk::list(&data)?;
+    for path in &mut files {
+        if path.ends_with("_c") {
+            path.truncate(path.len() - 2);
+        }
+    }
+    for entry in std::fs::read_dir(vpk.with_file_name("maps"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if let Some(name) = entry.file_name().to_string_lossy().strip_suffix(".vpk") {
+            files.push(format!("maps/{name}.vmap"));
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 /// Deadlock `game` folders on this PC: S2FM (CSDK) installs first, then Steam libraries.
@@ -1822,6 +2044,9 @@ impl Editor {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str::<Config>(&s).ok())
             .unwrap_or_default();
+        if self.recent_project.is_none() {
+            self.recent_project = c.recent_project;
+        }
         if self.template.is_none()
             && let Some(t) = c.template.filter(|t| t.is_file())
         {
@@ -1867,20 +2092,11 @@ impl Editor {
                 self.set_assets(a);
             }
         }
-        self.status = format!(
-            "template {}  |  game {}  |  {} assets",
-            self.template
-                .as_ref()
-                .map_or("none".into(), |p| p.display().to_string()),
-            self.game
-                .as_ref()
-                .map_or("none".into(), |p| p.display().to_string()),
-            self.browser.shown.len()
-        );
     }
 
     fn remember(&self) {
         let c = Config {
+            recent_project: self.recent_project.clone(),
             template: self.template.clone(),
             game: self.game.clone(),
             assets: self.assets.clone(),
@@ -1891,66 +2107,83 @@ impl Editor {
         }
     }
 
-    fn refresh_browser(&mut self) {
-        let mut rigs = Vec::new();
-        if let Some(a) = &self.assets {
-            find_glbs(a, "", &mut rigs);
-        }
-        let game = std::mem::take(&mut self.browser.real)
-            .into_iter()
-            .zip(std::mem::take(&mut self.browser.shown))
-            .filter(|(_, s)| s.starts_with("citadel/"))
-            .map(|(r, _)| r)
-            .collect::<Vec<_>>();
-        self.browser.rebuild(&game, &rigs);
+    fn invalidate_browser(&mut self) {
+        self.index_job = None;
+        self.index_ready = false;
+        self.browser.rebuild(&[], &[]);
+        self.browser.cur.clear();
     }
 
-    /// `dir` is Deadlock's `game` folder (or its `citadel` folder).
+    fn poll_browser(&mut self, ctx: &egui::Context) {
+        if self.index_ready {
+            return;
+        }
+        if let Some(rx) = &self.index_job {
+            match rx.try_recv() {
+                Ok((index, status)) => {
+                    self.browser.root = index.root;
+                    self.browser.shown = index.shown;
+                    self.browser.real = index.real;
+                    self.browser.hits_for = None;
+                    self.status = status;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.status = "Asset indexing stopped unexpectedly".into();
+                }
+            }
+            self.index_ready = true;
+            self.index_job = None;
+            return;
+        }
+
+        let game = self.game.clone();
+        let assets = self.assets.clone();
+        let ctx = ctx.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.index_job = Some(rx);
+        std::thread::spawn(move || {
+            let files = game.as_deref().map(game_files).transpose();
+            let mut rigs = Vec::new();
+            if let Some(dir) = assets {
+                find_glbs(&dir, "", &mut rigs);
+            }
+            let mut index = Browser::default();
+            let status = match files {
+                Ok(files) => {
+                    index.rebuild(&files.unwrap_or_default(), &rigs);
+                    format!("{} assets indexed", index.shown.len())
+                }
+                Err(error) => {
+                    index.rebuild(&[], &rigs);
+                    format!(
+                        "Game index: {error} ({} exported rigs available)",
+                        rigs.len()
+                    )
+                }
+            };
+            let _ = tx.send((index, status));
+            ctx.request_repaint();
+        });
+    }
+
     fn set_game(&mut self, dir: PathBuf) {
-        let vpk = [dir.join("citadel/pak01_dir.vpk"), dir.join("pak01_dir.vpk")]
-            .into_iter()
-            .find(|p| p.is_file());
-        let Some(vpk) = vpk else {
+        if game_vpk(&dir).is_none() {
             self.status = format!("{}: no citadel/pak01_dir.vpk", dir.display());
             return;
-        };
-        match std::fs::read(&vpk)
-            .map_err(|e| e.to_string())
-            .and_then(|d| s2fm::vpk::list(&d))
-        {
-            Ok(files) => {
-                let mut files: Vec<String> = files
-                    .into_iter()
-                    .map(|f| f.strip_suffix("_c").map_or(f.clone(), str::to_string))
-                    .collect();
-                // Each map ships as its own citadel/maps/<name>.vpk.
-                for e in std::fs::read_dir(vpk.with_file_name("maps"))
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    if let Some(m) = name.strip_suffix(".vpk") {
-                        files.push(format!("maps/{m}.vmap"));
-                    }
-                }
-                files.sort();
-                let mut rigs = Vec::new();
-                if let Some(a) = &self.assets {
-                    find_glbs(a, "", &mut rigs);
-                }
-                self.status = format!("{} game files from {}", files.len(), vpk.display());
-                self.browser.rebuild(&files, &rigs);
-                self.game = Some(dir);
-                self.remember();
-            }
-            Err(e) => self.status = format!("{}: {e}", vpk.display()),
         }
+        self.game = Some(dir);
+        self.invalidate_browser();
+        self.remember();
     }
 
     fn set_assets(&mut self, dir: PathBuf) {
+        self.preview = None;
         self.assets = Some(dir);
-        self.refresh_browser();
+        self.invalidate_browser();
+        self.map_job = None;
+        self.map_tried = None;
+        self.map_shown = None;
         self.remember();
     }
 
@@ -2116,6 +2349,14 @@ impl Editor {
                 }
             });
         });
+        self.poll_browser(ui.ctx());
+        if self.index_job.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Indexing assets...");
+            });
+            return;
+        }
         egui::Panel::left("asset-tree")
             .resizable(true)
             .default_size(240.0)
@@ -2362,7 +2603,7 @@ impl Editor {
     }
 }
 
-/// Read-only element tree of the shot description (the Element Viewer tab).
+/// Read-only element tree of the shot description (the Shot JSON tab).
 fn tree(ui: &mut egui::Ui, name: &str, v: &serde_json::Value) {
     use serde_json::Value as J;
     match v {
@@ -2400,7 +2641,22 @@ fn tree(ui: &mut egui::Ui, name: &str, v: &serde_json::Value) {
 
 impl eframe::App for Editor {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        self.poll_map(frame);
+        if let Some(rx) = &self.export {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.status = r.unwrap_or_else(|e| format!("Export failed: {e}"));
+                    self.export = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.status = "Export worker stopped".into();
+                    self.export = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.vp_tab != 1 {
+            self.poll_map(frame);
+        }
         self.draft_step(ui.ctx());
         let (dt, space, left, right) = ui.input(|i| {
             (
@@ -2410,6 +2666,15 @@ impl eframe::App for Editor {
                 i.key_pressed(egui::Key::ArrowRight),
             )
         });
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
+            if let Some(path) = self.path.clone().or_else(|| {
+                rfd::FileDialog::new()
+                    .add_filter("Shot", &["json"])
+                    .save_file()
+            }) {
+                self.save(path);
+            }
+        }
         let typing = ui.ctx().egui_wants_keyboard_input();
         if !typing && self.draft.is_none() {
             self.playing ^= space;
@@ -2428,10 +2693,13 @@ impl eframe::App for Editor {
             ui.ctx().request_repaint();
         }
         let title = format!(
-            "Source Filmmaker [{}{}]",
-            self.path
-                .as_ref()
-                .map_or("untitled".into(), |p| p.display().to_string()),
+            "S2FM Filmmaker - {}{}",
+            self.project_title()
+                .map(str::to_owned)
+                .unwrap_or_else(|| self
+                    .path
+                    .as_ref()
+                    .map_or("untitled".into(), |p| p.display().to_string())),
             if self.dirty { " *" } else { "" }
         );
         ui.ctx()
@@ -2459,7 +2727,7 @@ impl eframe::App for Editor {
             });
         egui::Panel::bottom("timeline")
             .resizable(true)
-            .default_size(330.0)
+            .default_size(260.0)
             .frame(frame(LIST))
             .show(ui, |ui| {
                 tabs(ui, &["Timeline", "Asset Browser"], &mut self.bottom_tab);
@@ -2471,7 +2739,7 @@ impl eframe::App for Editor {
             });
         egui::Panel::left("left")
             .resizable(true)
-            .default_size(360.0)
+            .default_size(320.0)
             .frame(frame(LIST))
             .show(ui, |ui| self.left(ui));
         egui::CentralPanel::default()
@@ -2485,6 +2753,47 @@ impl eframe::App for Editor {
 mod tests {
     use super::*;
     use eframe::egui::Vec2;
+
+    #[test]
+    fn work_camera_accepts_fly_input_on_a_shot_without_a_camera() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        let point = pos2(300.0, 180.0);
+        let frame = |editor: &mut Editor, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| editor.viewport(ui));
+        };
+        frame(&mut editor, vec![egui::Event::PointerMoved(point)]);
+        let start = editor.work_view();
+        frame(
+            &mut editor,
+            vec![
+                egui::Event::PointerButton {
+                    pos: point,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                egui::Event::Key {
+                    key: egui::Key::W,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        assert!(dot(sub(editor.work_view().eye, start.eye), start.f) > 0.0);
+        frame(
+            &mut editor,
+            vec![egui::Event::PointerMoved(point + vec2(30.0, 0.0))],
+        );
+        assert!(dot(editor.work_view().f, start.r) > 0.0);
+    }
 
     #[test]
     fn projects_look_at_to_centre_and_right_to_right() {

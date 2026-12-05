@@ -7,7 +7,7 @@ edition = "2024"
 [workspace]
 
 [dependencies]
-s2fm = { path = ".." }
+s2fm = { path = "..", features = ["render"] }
 eframe = "0.38.0"
 rfd = "0.18.0"
 png = "0.18.1"

@@ -321,7 +321,7 @@ pub(crate) fn qmul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
     ]
 }
 
-pub(crate) fn rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+pub fn rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     let r = qmul(
         qmul(q, [v[0], v[1], v[2], 0.0]),
         [-q[0], -q[1], -q[2], q[3]],

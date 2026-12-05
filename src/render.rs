@@ -495,8 +495,37 @@ struct Mesh {
     indices: Vec<u32>,
     /// (material, first index, count, centre, most pixels across it is in any frame)
     draws: Vec<(usize, u32, u32, [f32; 3], f32)>,
+    bounds: Vec<([f32; 3], [f32; 3])>,
     /// Skinned files: per vertex its 4 joints (skin order) and their weights.
     skin: Vec<f32>,
+}
+
+/// Split between primitives, whose vertices are stored consecutively in first-use order.
+fn fit_gpu_buffers(meshes: &mut Vec<Mesh>, limit: u64) -> Result<(), String> {
+    let mut index = 0;
+    while index < meshes.len() {
+        let m = &mut meshes[index];
+        let vertices = m.verts.len() / STRIDE;
+        if vertices as u64 * PACKED as u64 <= limit && m.indices.len() as u64 * 4 <= limit {
+            index += 1;
+            continue;
+        }
+        let cut = m.draws.len() / 2;
+        if cut == 0 { return Err("a single mesh primitive exceeds the GPU buffer limit".into()); }
+        let first_index = m.draws[cut].1;
+        let first_vertex = m.indices[first_index as usize];
+        let mut part = Mesh {
+            draws: m.draws.split_off(cut),
+            bounds: m.bounds.split_off(cut),
+            indices: m.indices.split_off(first_index as usize),
+            verts: m.verts.split_off(first_vertex as usize * STRIDE),
+            skin: if m.skin.is_empty() { Vec::new() } else { m.skin.split_off(first_vertex as usize * 8) },
+        };
+        for d in &mut part.draws { d.1 -= first_index; }
+        for v in &mut part.indices { *v -= first_vertex; }
+        meshes.insert(index + 1, part);
+    }
+    Ok(())
 }
 
 /// glTF meters (y, z, x) -> Source inches (x, y, z): a rotation, so winding and tangent
@@ -722,6 +751,7 @@ fn load_file(
                 .as_u64()
                 .map_or(fallback, |i| first_mat + i as usize);
             let centre = std::array::from_fn(|k| (lo[k] + hi[k]) / 2.0);
+            mesh.bounds.push((lo, hi));
             mesh.draws
                 .push((mat, start, mesh.indices.len() as u32 - start, centre, size));
         }
@@ -2930,6 +2960,31 @@ const AO: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
 /// Renders every frame of the session's shot to `<out>/test%04d.jpeg`. Returns the summary line.
 pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
+    // S2FM_FRAMES=6,990: draw only these frames (for comparing against SFM plates).
+    let only: Option<Vec<usize>> = std::env::var("S2FM_FRAMES")
+        .ok()
+        .map(|v| v.split(',').filter_map(|k| k.trim().parse().ok()).collect());
+    render_scene(doc, out, assets, None, only.as_deref())
+}
+
+/// A viewport supplies the playhead (shot seconds) and optionally a work camera.
+/// Returning None releases all scene resources. Pixels are the tone-mapped sRGB output.
+pub trait Preview {
+    fn progress(&mut self, _stage: &'static str) {}
+    fn cancelled(&self) -> bool {false}
+    fn next_view(&mut self) -> Option<(f64, Option<Cam>)>;
+    fn present(&mut self, camera: Cam, width: u32, height: u32, pixels: Vec<u8>);
+}
+
+pub fn preview(doc: &Doc, assets: &Path, viewport: &mut dyn Preview) -> Result<(), String> {
+    render_scene(doc, Path::new(""), assets, Some(viewport), None).map(|_| ())
+}
+
+pub fn export(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
+    render_scene(doc, out, assets, None, None)
+}
+
+fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut dyn Preview>, only: Option<&[usize]>) -> Result<String, String> {
     let clock = Instant::now();
     let tm = timeline::timing(doc)?;
     let ch = Channels::new(doc);
@@ -2941,10 +2996,6 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         Ok("mat") => 5.0,
         _ => 0.0,
     };
-    // S2FM_FRAMES=6,990: draw only these frames (for comparing against SFM plates).
-    let only: Option<Vec<usize>> = std::env::var("S2FM_FRAMES")
-        .ok()
-        .map(|v| v.split(',').filter_map(|k| k.trim().parse().ok()).collect());
     let (w, h) = (tm.width.max(16), tm.height.max(16));
     let name = tm
         .map
@@ -2994,17 +3045,19 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         "physics",
         "sky_funnelcloud",
     ];
+    let interactive = viewport.is_some();
     let keep = |node: &str, lo: [f32; 3], hi: [f32; 3]| {
         if SKIP.iter().any(|s| node.contains(s)) {
             return None;
         }
         let size = frusta
             .iter()
-            .filter(|(f, _, _)| sees(f, lo, hi))
+            .filter(|(f, _, _)| interactive || sees(f, lo, hi))
             .map(|(_, eye, px)| pixels(*eye, *px, lo, hi))
             .fold(0.0, f32::max);
         (size >= MIN_PIXELS).then_some(size)
     };
+    if let Some(v) = viewport.as_deref_mut() { v.progress("Reading map geometry..."); }
     let mut mats = Vec::new();
     let mut meshes = files
         .iter()
@@ -3096,6 +3149,8 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         }
     }
     let paths: Vec<(PathBuf, u32)> = caps.into_iter().collect();
+    if viewport.as_ref().is_some_and(|v| v.cancelled()) { return Ok(String::new()); }
+    if let Some(v) = viewport.as_deref_mut() { v.progress("Decoding materials and textures..."); }
     let images = decode_all(&paths);
     // The atlas area this export's surfaces use, so the 8192^2 lightmap need not all be uploaded.
     let mut rect = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
@@ -3135,6 +3190,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                 }))
         })
         .collect();
+    if let Some(v) = viewport.as_deref_mut() { v.progress("Preparing scene lighting..."); }
     let (cubes, (probe_table, probe_data)) = probe_light(
         &mut meshes[..map_meshes],
         &assets.join("deadlock/maps").join(name),
@@ -3155,8 +3211,9 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         env_table[4..7].copy_from_slice(&[1.0; 3]);
         env_table[8..11].copy_from_slice(&[-1.0; 3]);
     }
-    let loaded = clock.elapsed();
+    if viewport.as_ref().is_some_and(|v| v.cancelled()) { return Ok(String::new()); }
 
+    if let Some(v) = viewport.as_deref_mut() { v.progress("Uploading scene to the GPU..."); }
     let gpu = gpu()?;
     let d = &gpu.device;
     let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -3694,6 +3751,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         ..Default::default()
     });
     let probe_texels = storage_init(bytes(&probe_data));
+    drop(probe_data);
     let cubes_buf = d.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: 96 * posed.max(1) as u64,
@@ -4363,8 +4421,11 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
         bloom_pipe("top"),
     ];
 
+    fit_gpu_buffers(&mut meshes, d.limits().max_buffer_size)?;
+    let tris: usize = meshes.iter().map(|m| m.indices.len() / 3).sum();
+    if let Some(v) = viewport.as_deref_mut() { v.progress("Uploading meshes..."); }
     let gpu_meshes: Vec<(wgpu::Buffer, wgpu::Buffer, Option<wgpu::Buffer>)> = meshes
-        .iter()
+        .iter_mut()
         .map(|m| {
             let v = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
@@ -4383,10 +4444,13 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                     usage: wgpu::BufferUsages::VERTEX,
                 })
             });
+            // Draw calls only need the ranges and materials once the GPU owns the geometry.
+            m.verts = Vec::new();
+            m.indices = Vec::new();
+            m.skin = Vec::new();
             (v, i, sk)
         })
         .collect();
-    let tris: usize = meshes.iter().map(|m| m.indices.len() / 3).sum();
 
     let rt = wgpu::TextureUsages::RENDER_ATTACHMENT;
     let color = target(&gpu, w, h, MSAA, HDR, rt).create_view(&Default::default());
@@ -4731,11 +4795,15 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
     // JPEG encoding runs on worker threads while the GPU draws the next frame.
     let (tx, rx) = std::sync::mpsc::sync_channel::<(PathBuf, Vec<u8>)>(8);
     let rx = std::sync::Mutex::new(rx);
+    let loaded = clock.elapsed();
+    if let Some(v) = viewport.as_deref_mut() { v.progress("Drawing the first frame..."); }
     let draw_start = Instant::now();
+    let mut drawn_frames = 0usize;
     let result = std::thread::scope(|sc| -> Result<(), String> {
-        let workers: Vec<_> = (0..std::thread::available_parallelism()
+        let writers = std::thread::available_parallelism()
             .map_or(4, |n| n.get())
-            .clamp(2, 8))
+            .clamp(2, 8);
+        let workers: Vec<_> = (0..if interactive { 0 } else { writers })
             .map(|_| {
                 sc.spawn(|| -> Result<(), String> {
                     loop {
@@ -4756,13 +4824,29 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
             })
             .collect();
         let sent = (|| -> Result<(), String> {
-            for k in 0..tm.count {
-                if only.as_ref().is_some_and(|o| !o.contains(&k)) {
-                    continue;
-                }
+            let mut frames = (0..tm.count).filter(|k| only.as_ref().is_none_or(|o| o.contains(k)));
+            loop {
+                let (k, camera) = if let Some(v) = viewport.as_deref_mut() {
+                    let Some((time, camera)) = v.next_view() else { break };
+                    if tm.count == 0 { return Err("the shot has no frames".into()); }
+                    let frame = ((time - tm.start) * tm.fps).round() as usize;
+                    (frame.min(tm.count - 1), camera)
+                } else {
+                    let Some(frame) = frames.next() else { break };
+                    (frame, None)
+                };
                 let t = tm.start + k as f64 / tm.fps;
-                let cam = timeline::camera(doc, &ch, t)?;
-                let mut g: Vec<f32> = clip_rows(&cam, w as f64 / h as f64).concat();
+                let cam = match camera {
+                    Some(cam) => cam,
+                    None => timeline::camera(doc, &ch, t)?,
+                };
+                let rows = clip_rows(&cam, w as f64 / h as f64);
+                let planes = frustum(&rows);
+                let visible = |mi: usize, di: usize| {
+                    let (lo, hi) = meshes[mi].bounds[di];
+                    gpu_meshes[mi].2.is_some() || sees(&planes, lo, hi)
+                };
+                let mut g: Vec<f32> = rows.concat();
                 g.extend(cam.position.map(|x| x as f32));
                 g.push(1.0);
                 g.extend(look.sun_dir);
@@ -4865,7 +4949,8 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                             gpu_meshes[mi].1.slice(..),
                             wgpu::IndexFormat::Uint32,
                         );
-                        for &(mat, first, count, _, _) in &mesh.draws {
+                        for (di, &(mat, first, count, _, _)) in mesh.draws.iter().enumerate() {
+                            if !visible(mi, di) {continue;}
                             let m = &mats[mat];
                             if m.alpha != Alpha::Opaque {
                                 continue;
@@ -4927,6 +5012,7 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                     let mut order: Vec<(usize, usize, f64)> = Vec::new();
                     for (mi, mesh) in meshes.iter().enumerate() {
                         for (di, dr) in mesh.draws.iter().enumerate() {
+                            if !visible(mi, di) {continue;}
                             let a = mats[dr.0].alpha;
                             let dist = (0..3)
                                 .map(|i| (dr.3[i] as f64 - cam.position[i]).powi(2))
@@ -5066,6 +5152,11 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
                     }
                 }
                 readback.unmap();
+                drawn_frames += 1;
+                if let Some(v) = viewport.as_deref_mut() {
+                    v.present(cam, w, h, rgba);
+                    continue;
+                }
                 tx.send((out.join(format!("test{k:04}.jpeg")), rgba))
                     .map_err(|_| "a JPEG writer stopped".to_string())?;
             }
@@ -5083,14 +5174,14 @@ pub fn render(doc: &Doc, out: &Path, assets: &Path) -> Result<String, String> {
     Ok(format!(
         "{}{} frames {w}x{h} to {}: {} files, {} actors, {tris} triangles, {} textures; load {:.1} s, draw {:.1} s ({:.0} ms/frame)",
         notes.iter().map(|n| n.clone() + "\n").collect::<String>(),
-        tm.count,
+        drawn_frames,
         out.display(),
         files.len(),
         actors.len(),
         paths.len(),
         loaded.as_secs_f64(),
         drawn.as_secs_f64(),
-        drawn.as_secs_f64() * 1000.0 / tm.count.max(1) as f64
+        drawn.as_secs_f64() * 1000.0 / drawn_frames.max(1) as f64
     ))
 }
 
@@ -5118,6 +5209,28 @@ const BAKED: f32 = 1.0;
 #[cfg(test)]
 mod tests {
     use super::{PACKED, STRIDE, UPPER, average, bc3, is_bc, layers, pack};
+
+    #[test]
+    fn gpu_mesh_parts_preserve_draw_order_and_local_indices() {
+        let mut mesh = super::Mesh::default();
+        for i in 0..4u32 {
+            mesh.indices.extend([3*i,3*i+1,3*i+2]);
+            mesh.verts.extend(std::iter::repeat_n(i as f32,3*super::STRIDE));
+            mesh.skin.extend(std::iter::repeat_n(i as f32,24));
+            mesh.draws.push((i as usize,3*i,3,[0.0;3],1.0));
+            mesh.bounds.push(([0.0;3],[1.0;3]));
+        }
+        let mut parts=vec![mesh];
+        super::fit_gpu_buffers(&mut parts,(super::PACKED*3) as u64).unwrap();
+        assert_eq!(parts.len(),4);
+        for (i,m) in parts.iter().enumerate() {
+            assert_eq!(m.indices,[0,1,2]);
+            assert_eq!(m.draws[0].0,i);
+            assert_eq!(m.draws[0].1,0);
+            assert_eq!(m.verts[0],i as f32);
+            assert_eq!(m.skin[0],i as f32);
+        }
+    }
 
     #[test]
     fn blend_layers_read_from_the_vmat() {

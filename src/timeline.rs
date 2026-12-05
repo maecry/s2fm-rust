@@ -183,6 +183,7 @@ fn mix(a: &[f64], b: &[f64], w: f64, quat: bool) -> Vec<f64> {
 
 /// The shot camera at one moment: Source position (inches), orientation (x, y, z, w; +X
 /// forward, Z up) and SFM's horizontal field of view in degrees.
+#[derive(Clone, Copy, PartialEq)]
 pub struct Cam {
     pub position: [f64; 3],
     pub orientation: [f64; 4],
