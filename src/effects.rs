@@ -870,11 +870,10 @@ fn grenade_sparks(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
 /// 47] at 0.995). C_OP_RenderTrails: effects/spark, added, overbright 4, add self 1, unlit,
 /// shifted forward 0.15; its trail length times a curve over its life (1, 1 at 0.47, 0).
 /// C_OP_RenderSprites: yellowflare at radius 0.5, added, overbright 10, add self 20 (a gain of
-/// 210), unlit (shape 0, gaussian: the texture's profile 0.46 at a fifth, 0.03 by 0.4).
+/// 210), unlit, with clamped texture coordinates.
 /// shortcut: the trail length's default (0.1) and the trails' length scale (1) and cap (2000)
-/// not traced; the bounce as a flat floor at control point 0, on from 0.065 s; the textures as
-/// their means (spark's 0.088 0.077 0.063 over shape 1's 0.4; yellowflare's per channel 1.22
-/// 0.95 0.77 times the gaussian's).
+/// not traced; the bounce as a flat floor at control point 0, on from 0.065 s; the trail
+/// texture as its mean (spark's 0.088 0.077 0.063 over shape 1's 0.4).
 fn grenade_burst(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
     const LENGTH: &[Key] = &[
         [0.0, 1.0, 0.0, 0.0],
@@ -918,12 +917,11 @@ fn grenade_burst(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
         let tex = [0.088, 0.077, 0.063];
         // The radius capped at the length, as the sparks'.
         trail(pos, vel, len, 0.15, r.min(len), std::array::from_fn(|j| c[j] * 8.0 * tex[j] / 0.4), out);
-        let fl = [1.22, 0.95, 0.77];
         flares.push(Sprite {
             pos,
             size: r * 0.5,
-            colour: [c[0] * 210.0 * fl[0], c[1] * 210.0 * fl[1], c[2] * 210.0 * fl[2], 0.0],
-            axis: [0.0, 0.0, 0.0, 0.16],
+            colour: [c[0] * 210.0, c[1] * 210.0, c[2] * 210.0, 0.25],
+            axis: [0.0; 4],
         });
     }
     // Each renderer draws the whole collection in turn.

@@ -1655,6 +1655,7 @@ fn effect_light_sums(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, ro
 @group(0) @binding(34) var shear_t: texture_2d<f32>;
 // beam_flame_shape's luma and alpha (effects::FLAME_TEXTURE).
 @group(0) @binding(35) var flame_t: texture_2d<f32>;
+@group(0) @binding(36) var yellowflare_t: texture_2d<f32>;
 struct Decaled { albedo: vec3<f32>, rough: f32, n: vec3<f32> }
 fn ground_decals(p: vec3<f32>, n0: vec3<f32>, albedo0: vec3<f32>, rough0: f32) -> Decaled {
     var albedo = albedo0;
@@ -2726,6 +2727,18 @@ fn rope_lookup(x: f32, layers: f32) -> f32 {
         let k = select(pow(1.0 - e, 2.0) * 0.6, 1.0, e < 0.45);
         return vec4<f32>(i.c.rgb * k * select(0.35, 1.0, e < 0.45), 0.0);
     }
+    if (i.c.a > 0.125 && i.c.a < 0.375) {
+        let dims = textureDimensions(yellowflare_t);
+        if (dims.x == 1u && dims.y == 1u) {
+            // Older asset exports may lack yellowflare. Keep their Gaussian approximation.
+            let k = exp(-dot(i.q, i.q) / (2.0 * 0.16 * 0.16));
+            return vec4<f32>(i.c.rgb * vec3<f32>(1.22, 0.95, 0.77) * k, 0.0);
+        }
+        let edge = 0.5 / vec2<f32>(dims);
+        let uv = clamp(vec2<f32>(i.q.x, -i.q.y) * 0.5 + 0.5, edge, 1.0 - edge);
+        let flare = textureSampleLevel(yellowflare_t, sky_s, uv, 0.0);
+        return vec4<f32>(i.c.rgb * flare.rgb * flare.a, 0.0);
+    }
     let r = length(i.q);
     if (r > 1.0) { discard; }
     if (i.c.a > 2.5) {
@@ -2738,7 +2751,6 @@ fn rope_lookup(x: f32, layers: f32) -> f32 {
     } else if (i.c.a > 0.5) {
         k = smoothstep(1.0, 0.0, abs(i.q.y)) * smoothstep(1.0, 0.6, abs(i.q.x));
     } else {
-        // A flare (effects::grenade_burst) when i.dark (axis.w) is its gaussian's sigma.
         k = select(pow(1.0 - r, 2.0), exp(-r * r / (2.0 * i.dark * i.dark)), i.dark > 0.0);
     }
     return vec4<f32>(i.c.rgb * k, 0.0);
@@ -3294,6 +3306,7 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
             tex_entry(33, true),
             tex_entry(34, true),
             tex_entry(35, true),
+            tex_entry(36, true),
             wgpu::BindGroupLayoutEntry {
                 binding: 23,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3723,6 +3736,15 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
         })
         .unwrap_or_else(|_| (1, 1, vec![0, 0]));
     let flame_view = tex2d(fw, fh, wgpu::TextureFormat::Rg8Unorm, &flame);
+    let flare = ptex("materials/particle/yellowflare.png")
+        .map(|img| img.into_rgba8())
+        .unwrap_or_else(|_| image::RgbaImage::new(1, 1));
+    let flare_view = tex2d(
+        flare.width(),
+        flare.height(),
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        flare.as_raw(),
+    );
     let decal_views = crate::effects::DECAL_TEXTURES.map(|f| {
         let img = grey(f);
         d.create_texture_with_data(
@@ -3919,6 +3941,10 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
             wgpu::BindGroupEntry {
                 binding: 35,
                 resource: wgpu::BindingResource::TextureView(&flame_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 36,
+                resource: wgpu::BindingResource::TextureView(&flare_view),
             },
         ],
     });
