@@ -500,6 +500,35 @@ struct Mesh {
     skin: Vec<f32>,
 }
 
+/// Load the default beam bodygroup and apply the particle renderer's PBR override.
+fn load_scrap(assets: &Path, mats: &mut Vec<Material>) -> Result<Mesh, String> {
+    let dir = assets.join("deadlock/particle-textures");
+    let path = dir.join("materials/particle/abilities/ratking/ratking_scrap_grenade_scrap_metal.vmat");
+    let kv = crate::vmat::parse(&std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?);
+    let texture = |key: &str| kv.get(key).map(|p| dir.join(p)).filter(|p| p.is_file())
+        .ok_or_else(|| format!("{}: missing {key}", path.display()));
+    let base = texture("TextureColor1")?;
+    let normal = texture("TextureNormal1")?;
+    let rough = texture("TextureRoughness1")?.with_extension("roughness");
+    let mesh = load_file(&assets.join(crate::effects::SCRAP_MODEL), mats, &|name, _, _| {
+        name.ends_with(".beam").then_some(MAX_TEX as f32)
+    })?;
+    if mesh.draws.is_empty() { return Err("scrap_metal has no beam mesh".into()); }
+    let tint = [255.0, 171.0, 118.0].map(|v| crate::vmat::srgb_to_linear(v / 255.0));
+    for &(index, ..) in &mesh.draws {
+        let m = &mut mats[index];
+        m.images[0] = Some(base.clone());
+        m.images[1] = Some(normal.clone());
+        m.images[2] = Some(rough.clone());
+        m.images[3] = None;
+        m.params[0] = [1.0; 4];
+        // The model initializer's literal $SELFILLUM is 10; field 17 supplies its tint.
+        m.params[1] = [10.0 * tint[0], 10.0 * tint[1], 10.0 * tint[2], 1.0];
+        m.params[2] = [0.692, 1.0, -1.0, 0.0];
+    }
+    Ok(mesh)
+}
+
 /// Split between primitives, whose vertices are stored consecutively in first-use order.
 fn fit_gpu_buffers(meshes: &mut Vec<Mesh>, limit: u64) -> Result<(), String> {
     let mut index = 0;
@@ -1149,6 +1178,12 @@ fn decode(path: &Path, cap: u32) -> Option<Mips> {
             &path.with_extension("vmat"),
             e.as_bytes()[5] as u32 - b'0' as u32,
         )?,
+        Some("roughness") => {
+            let rough = image::open(path.with_extension("png")).ok()?.into_luma8();
+            image::RgbaImage::from_fn(rough.width(), rough.height(), |x, y| {
+                image::Rgba([255, rough.get_pixel(x, y)[0], 255, 255])
+            })
+        }
         _ => image::open(path).ok()?.to_rgba8(),
     };
     while img.width() > cap || img.height() > cap {
@@ -1656,6 +1691,8 @@ fn effect_light_sums(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, ro
 @group(0) @binding(34) var shear_t: texture_2d<f32>;
 // beam_flame_shape's luma and alpha (effects::FLAME_TEXTURE).
 @group(0) @binding(35) var flame_t: texture_2d<f32>;
+@group(0) @binding(40) var sparks_t: texture_2d<f32>;
+@group(0) @binding(41) var spark_t: texture_2d<f32>;
 @group(0) @binding(36) var yellowflare_t: texture_2d<f32>;
 @group(0) @binding(37) var crater_t: texture_2d<f32>;
 @group(0) @binding(38) var<storage, read> projections: array<vec4<f32>>;
@@ -2441,7 +2478,13 @@ struct SO {
     } else if (c.a < 1.5) {
         var side = cross(axis.xyz, e);
         if (length(side) < 1e-4) { side = cross(axis.xyz, vec3<f32>(0.0, 0.0, 1.0)); }
-        w = p + axis.xyz * q.x * (axis.w + size) + normalize(side) * q.y * size;
+        let half_length = select(axis.w + size, axis.w, c.a > 1.05);
+        w = p + axis.xyz * q.x * half_length + normalize(side) * q.y * size;
+        if (c.a > 1.05 && c.a < 1.15) {
+            let rd = size / max(distance(g.eye.xyz, p + axis.xyz * q.x * half_length), 1e-3);
+            let f = saturate((0.04 - rd) / 0.02);
+            fade = f * f;
+        }
     } else {
         // Lifted off the ground so the depth test keeps it (effect points sit a little low).
         w = p + vec3<f32>(q * size, 4.0);
@@ -2757,6 +2800,28 @@ fn rope_lookup(x: f32, layers: f32) -> f32 {
         let e = max(abs(i.q.x), abs(i.q.y));
         let k = select(pow(1.0 - e, 2.0) * 0.6, 1.0, e < 0.45);
         return vec4<f32>(i.c.rgb * k * select(0.35, 1.0, e < 0.45), 0.0);
+    }
+    if (i.c.a > 1.05 && i.c.a < 1.25) {
+        // RenderTrails uses U across the strip and both materials flip V along it.
+        let uv = i.q.yx * 0.5 + 0.5;
+        var t: vec4<f32>;
+        var dims: vec2<u32>;
+        var mean: vec3<f32>;
+        if (i.c.a < 1.15) {
+            t = textureSampleLevel(sparks_t, sky_s, uv, 0.0);
+            dims = textureDimensions(sparks_t);
+            mean = vec3<f32>(0.17);
+        } else {
+            t = textureSampleLevel(spark_t, sky_s, uv, 0.0);
+            dims = textureDimensions(spark_t);
+            mean = vec3<f32>(0.088, 0.077, 0.063);
+        }
+        if (all(dims == vec2<u32>(1u))) {
+            if (length(i.q) > 1.0) { discard; }
+            let k = smoothstep(1.0, 0.0, abs(i.q.y)) * smoothstep(1.0, 0.6, abs(i.q.x));
+            return vec4<f32>(i.c.rgb * mean * k / 0.4, 0.0);
+        }
+        return vec4<f32>(i.c.rgb * t.rgb * t.a, 0.0);
     }
     if (i.c.a > 0.125 && i.c.a < 0.375) {
         let dims = textureDimensions(yellowflare_t);
@@ -3167,7 +3232,32 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
             meshes.push(m);
         }
     }
-    let posed = actors.len() + rat_slots;
+    let scrap_systems: Vec<_> = systems.iter().filter(|s| s.has_scrap()).collect();
+    let scrap_mesh = if scrap_systems.is_empty() { None } else {
+        load_scrap(assets, &mut mats).map_err(|e| notes.push(format!("scrap using sprite fallback: {e}"))).ok()
+    };
+    let mut scrap_frames = Vec::new();
+    let mut scrap_slots = 0;
+    if let Some(base) = scrap_mesh {
+        for k in 0..tm.count {
+            let mut pieces = Vec::new();
+            let t = tm.start + k as f64 / tm.fps;
+            for sys in &scrap_systems { sys.scrap_models(doc, &ch, t, &mut pieces); }
+            scrap_slots = scrap_slots.max(pieces.len());
+            scrap_frames.push(pieces);
+        }
+        for slot in 0..scrap_slots {
+            let mut m = base.clone();
+            m.skin.clear();
+            for v in m.verts.chunks_mut(STRIDE) {
+                v[16..19].copy_from_slice(&[-1.0, -1.0, (actors.len() + rat_slots + slot) as f32]);
+                m.skin.extend([joint_count as f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+            }
+            joint_count += 1;
+            meshes.push(m);
+        }
+    }
+    let posed = actors.len() + rat_slots + scrap_slots;
     let rats: Vec<Vec<crate::effects::Rat>> = (0..tm.count)
         .map(|k| {
             let t = tm.start + k as f64 / tm.fps;
@@ -3220,6 +3310,7 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
         .flat_map(|k| {
             let t = tm.start + k as f64 / tm.fps;
             let rats = &rats[k];
+            let scraps = scrap_frames.get(k);
             actors
                 .iter()
                 .map(move |a| {
@@ -3230,6 +3321,9 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
                     rats.get(s).map_or([0.0; 3], |r| {
                         [r.pos[0] as f64, r.pos[1] as f64, r.pos[2] as f64 + 5.0]
                     })
+                }))
+                .chain((0..scrap_slots).map(move |s| {
+                    scraps.and_then(|v| v.get(s)).map_or([0.0; 3], |p| p.pos.map(f64::from))
                 }))
         })
         .collect();
@@ -3341,6 +3435,8 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
             tex_entry(37, true),
             storage(38, wgpu::ShaderStages::FRAGMENT),
             tex_entry(39, true),
+            tex_entry(40, true),
+            tex_entry(41, true),
             wgpu::BindGroupLayoutEntry {
                 binding: 23,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3777,15 +3873,14 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
         })
         .unwrap_or_else(|_| (1, 1, vec![0, 0]));
     let flame_view = tex2d(fw, fh, wgpu::TextureFormat::Rg8Unorm, &flame);
-    let flare = ptex("materials/particle/yellowflare.png")
-        .map(|img| img.into_rgba8())
-        .unwrap_or_else(|_| image::RgbaImage::new(1, 1));
-    let flare_view = tex2d(
-        flare.width(),
-        flare.height(),
-        wgpu::TextureFormat::Rgba8UnormSrgb,
-        flare.as_raw(),
-    );
+    let particle_rgba = |path: &str| {
+        let img = ptex(path).map(|img| img.into_rgba8())
+            .unwrap_or_else(|_| image::RgbaImage::new(1, 1));
+        tex2d(img.width(), img.height(), wgpu::TextureFormat::Rgba8UnormSrgb, img.as_raw())
+    };
+    let flare_view = particle_rgba("materials/particle/yellowflare.png");
+    let sparks_view = particle_rgba("materials/particle/sparks/sparks_seq0.png");
+    let spark_view = particle_rgba("materials/effects/spark.png");
     let decal_views = crate::effects::DECAL_TEXTURES.map(|f| {
         let img = grey(f);
         d.create_texture_with_data(
@@ -3998,6 +4093,14 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
             wgpu::BindGroupEntry {
                 binding: 39,
                 resource: wgpu::BindingResource::TextureView(&decal_views[3]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 40,
+                resource: wgpu::BindingResource::TextureView(&sparks_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 41,
+                resource: wgpu::BindingResource::TextureView(&spark_view),
             },
         ],
     });
@@ -4990,6 +5093,9 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
                             rig.pose(rats[k].get(s), &mut jm);
                         }
                     }
+                    for slot in 0..scrap_slots {
+                        crate::actors::pose_scrap(scrap_frames[k].get(slot), &mut jm);
+                    }
                     gpu.queue.write_buffer(&joints_buf, 0, bytes(&jm));
                     let n = posed;
                     let c: Vec<f32> = cubes[k * n..(k + 1) * n]
@@ -5002,7 +5108,7 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
                 }
                 let mut sprites = Vec::new();
                 for sys in &systems {
-                    sys.sprites(doc, &ch, t, &mut sprites);
+                    sys.draw_sprites(doc, &ch, t, &mut sprites, scrap_slots == 0);
                 }
                 // The nibble icons over every dark disc, as the plates show them.
                 sprites.sort_by_key(|s| (s.colour[3] > 8.95 && s.colour[3] < 9.95) as u8);

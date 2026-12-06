@@ -226,6 +226,19 @@ impl Actor {
     }
 }
 
+/// A rigid particle mesh in Source inches. Unused slots collapse at the origin.
+pub fn pose_scrap(piece: Option<&crate::effects::Scrap>, out: &mut Vec<f32>) {
+    let Some(piece) = piece else { out.extend([0.0; 16]); return; };
+    let [roll, yaw, pitch] = piece.angles.map(|v| (0.5 * f64::from(v).to_radians()).sin_cos());
+    let q = crate::bake::qmul(
+        [0.0, 0.0, yaw.0, yaw.1],
+        crate::bake::qmul([0.0, pitch.0, 0.0, pitch.1], [roll.0, 0.0, 0.0, roll.1]),
+    );
+    let mut m = rigid(&piece.pos.map(f64::from), &q);
+    for v in &mut m[..12] { *v *= f64::from(piece.scale); }
+    out.extend(m.map(|v| v as f32));
+}
+
 /// A model posed by a particle system rather than the session: its skin's rest skeleton, one
 /// looping clip, and each joint's bind matrix (as `Actor` keeps them).
 pub struct Rig {

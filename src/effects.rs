@@ -133,7 +133,10 @@ pub fn find(doc: &Doc) -> (Vec<System>, Vec<(String, usize)>) {
                 kind,
                 el,
                 points: elems(doc, el, "controlPoints"),
-                seed: el as u32,
+                seed: match doc.elements[el].get("randomSeed") {
+                    Some(Value::Int(seed)) => *seed as u32,
+                    _ => el as u32,
+                },
             }),
             None => match skipped.iter_mut().find(|(f, _)| f == file) {
                 Some(s) => s.1 += 1,
@@ -821,15 +824,16 @@ fn sphere_dir(h1: f32, h2: f32, upper: bool) -> [f32; 3] {
 
 /// A C_OP_RenderTrails streak as shape 1 (additive): its head at `pos`, `len` behind it along
 /// `vel`, half-width `r`, shifted forward `shift` of its length.
-fn trail(pos: [f32; 3], vel: [f32; 3], len: f32, shift: f32, r: f32, c: [f32; 3], out: &mut Vec<Sprite>) {
+fn trail(pos: [f32; 3], vel: [f32; 3], len: f32, shift: f32, r: f32, c: [f32; 3], shape: f32, out: &mut Vec<Sprite>) {
     let s = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt().max(1e-6);
     let d = vel.map(|x| x / s);
     let mid = (shift - 0.5) * len;
+    let extent = if shape == 1.0 { (0.5 * len - r).max(0.0) } else { 0.5 * len };
     out.push(Sprite {
         pos: [0, 1, 2].map(|i| pos[i] + d[i] * mid),
         size: r,
-        colour: [c[0], c[1], c[2], 1.0],
-        axis: [d[0], d[1], d[2], (0.5 * len - r).max(0.0)],
+        colour: [c[0], c[1], c[2], shape],
+        axis: [d[0], d[1], d[2], extent],
     });
 }
 
@@ -841,9 +845,7 @@ fn trail(pos: [f32; 3], vel: [f32; 3], len: f32, shift: f32, r: f32, c: [f32; 3]
 /// 0.25..0.5. C_OP_RenderTrails: sparks (sequence 0), added, overbright 15, add self 10 (a gain
 /// of 11), unlit; length its speed times its trail length times 0.5, grown in over 0.1 s, at
 /// most 30.
-/// shortcut: sparks' sequence as its premultiplied mean 0.17 over shape 1's 0.4; the colour
-/// fade over the whole life (C_OP_ColorInterpolate's default times not traced); the position
-/// noise (+-3) and the fading by size (0.02..0.04) left out.
+/// shortcut: the colour fades over the whole life; position noise (+-3) is omitted.
 fn grenade_sparks(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
     const RADIUS: &[Key] = &[
         [0.0, 0.3636, 13.929564, 13.929564],
@@ -872,9 +874,9 @@ fn grenade_sparks(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
         let r = (2.0 + 4.0 * bias(h(8), (1.0 - 0.545) / 2.0)) * curve(RADIUS, x).max(0.0);
         let k = h(9);
         let c = [[248.0f32, 249.0, 203.0], [151.0, 191.0, 88.0], [96.0, 137.0, 11.0]]
-            .map(|[lo, hi, end]| lin(lo + (hi - lo) * k + (end - lo - (hi - lo) * k) * x) * 165.0 * 0.17 / 0.4);
+            .map(|[lo, hi, end]| lin(lo + (hi - lo) * k + (end - lo - (hi - lo) * k) * x) * 165.0);
         // C_OP_RenderTrails caps the radius at the length (m_flConstrainRadiusToLengthRatio 1).
-        trail([0, 1, 2].map(|i| p0[i] + p[i]), vel, len, 0.0, r.min(len), c, out);
+        trail([0, 1, 2].map(|i| p0[i] + p[i]), vel, len, 0.0, r.min(len), c, 1.1, out);
     }
 }
 
@@ -888,9 +890,7 @@ fn grenade_sparks(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
 /// shifted forward 0.15; its trail length times a curve over its life (1, 1 at 0.47, 0).
 /// C_OP_RenderSprites: yellowflare at radius 0.5, added, overbright 10, add self 20 (a gain of
 /// 210), unlit, with clamped texture coordinates.
-/// shortcut: the trail length's default (0.1) and the trails' length scale (1) and cap (2000)
-/// not traced; the bounce as a flat floor at control point 0, on from 0.065 s; the trail
-/// texture as its mean (spark's 0.088 0.077 0.063 over shape 1's 0.4).
+/// shortcut: initial trail length defaults to 0.1; the collision surface is a flat floor at CP0.
 fn grenade_burst(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
     const LENGTH: &[Key] = &[
         [0.0, 1.0, 0.0, 0.0],
@@ -931,9 +931,8 @@ fn grenade_burst(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
         });
         let pos = [0, 1, 2].map(|i| p0[i] + p[i]);
         let len = (0.1 * curve(LENGTH, x).max(0.0) * speed).min(2000.0);
-        let tex = [0.088, 0.077, 0.063];
         // The radius capped at the length, as the sparks'.
-        trail(pos, vel, len, 0.15, r.min(len), std::array::from_fn(|j| c[j] * 8.0 * tex[j] / 0.4), out);
+        trail(pos, vel, len, 0.15, r.min(len), c.map(|v| v * 8.0), 1.2, out);
         flares.push(Sprite {
             pos,
             size: r * 0.5,
@@ -985,24 +984,28 @@ pub fn grenade_ground_emission(age: f32) -> f32 {
     ], age)
 }
 
+pub const SCRAP_MODEL: &str = "deadlock-models/models/props_gameplay/scrap_metal/dmx/mesh/scrap_metal.glb";
+pub struct Scrap {
+    pub pos: [f32; 3],
+    pub scale: f32,
+    pub angles: [f32; 3],
+}
+
 /// ratking_scrap_grenade_explode_model.vpcf: 8..10 scrap_metal pieces (biased, -0.495) in a
 /// sphere 10..20 round control point 0, upper half, 10..30 up, thrown out at 75..450 (control
 /// point 1's x times 0.5..3) plus up 150..350; living 0.75..1.2 s (biased, -0.3); scale 0.75..2
 /// (biased, -0.57) times a curve over its life (0 -> 0.89 -> 0.92 -> 0); Verlet, drag 0.05,
 /// gravity -1100, no collision; self-illum tint [255 171 118]. Its 10 (field 18, 10 times
 /// control point 1's y) is a material input, not a brightness.
-/// shortcut: drawn as glowing cards (shape 4) of 9 times their scale; the model, its spin and
-/// its material (ratking_scrap_grenade_scrap_metal.vmat, which reads that 10) not drawn.
-fn grenade_scrap(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
+/// The mesh uses its default beam bodygroup. In older asset exports a glowing card stands in.
+fn grenade_scrap(p0: [f32; 3], age: f32, seed: u32, mut emit: impl FnMut(Scrap)) {
     const SCALE: &[Key] = &[
         [0.0, 0.0, 7.613913, 7.613913],
         [0.116734, 0.8888, 2.067201, 2.067201],
         [0.445588, 0.92112, -1.006265, -1.006265],
         [1.0, 0.0, -1.661436, -1.661436],
     ];
-    let lin = |c: f32| crate::vmat::srgb_to_linear(c / 255.0);
     let count = 8 + (2.0 * bias(hash(seed ^ 0x68e3_1da4), (1.0 - 0.495) / 2.0)).round() as u32;
-    let tint = [255.0f32, 171.0, 118.0].map(lin);
     for n in 0..count {
         let h = |k: u32| hash(seed ^ n.wrapping_mul(0x1656_67b1) ^ k.wrapping_mul(0xd3a2_646c));
         let life = 0.75 + 0.45 * bias(h(1), (1.0 - 0.3) / 2.0);
@@ -1019,11 +1022,12 @@ fn grenade_scrap(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
             continue;
         };
         let scale = (0.75 + 1.25 * bias(h(8), (1.0 - 0.57) / 2.0)) * curve(SCALE, x).max(0.0);
-        out.push(Sprite {
+        let signed = |x: f32, key| if h(key) < 0.5 { -x } else { x };
+        let roll = signed(360.0 * h(9), 10) + age * signed(270.0 + 230.0 * h(11), 12);
+        emit(Scrap {
             pos: [0, 1, 2].map(|i| p0[i] + p[i]),
-            size: 9.0 * scale,
-            colour: [tint[0], tint[1], tint[2], 4.0],
-            axis: [0.0; 4],
+            scale,
+            angles: [roll, signed(360.0 * h(13), 14), signed(360.0 * h(15), 16)],
         });
     }
 }
@@ -2363,7 +2367,25 @@ impl System {
         }
     }
 
+    pub fn has_scrap(&self) -> bool {
+        self.file.ends_with(GRENADE) || self.file.ends_with("ratking_scrap_grenade_explode_model.vpcf")
+    }
+
+    pub fn scrap_models(&self, doc: &Doc, ch: &Channels, t: f64, out: &mut Vec<Scrap>) {
+        for (start, _) in spans(&ch.switches(doc, self.el, "emitting")) {
+            let age = t - start;
+            if age <= 0.0 || age >= 1.2 { continue; }
+            if let Some(origin) = self.point(doc, ch, 0, t) {
+                grenade_scrap(origin.map(|v| v as f32), age as f32, self.seed ^ 0x1b87_3593, |s| out.push(s));
+            }
+        }
+    }
+
     pub fn sprites(&self, doc: &Doc, ch: &Channels, t: f64, out: &mut Vec<Sprite>) {
+        self.draw_sprites(doc, ch, t, out, true);
+    }
+
+    pub fn draw_sprites(&self, doc: &Doc, ch: &Channels, t: f64, out: &mut Vec<Sprite>, scrap_cards: bool) {
         let keys = ch.switches(doc, self.el, "emitting");
         let c = colour(&self.file);
         for (start, stop) in spans(&keys) {
@@ -2478,7 +2500,7 @@ impl System {
                         let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                         if len > 1e-3 {
                             let w = 6.0 * (1.0 - (j as f32 - 0.5) / n as f32);
-                            trail(a, d, len, 0.0, w, [c[0] * k, c[1] * k, c[2] * k], out);
+                            trail(a, d, len, 0.0, w, [c[0] * k, c[1] * k, c[2] * k], 1.0, out);
                         }
                         a = b;
                     }
@@ -2515,21 +2537,24 @@ impl System {
                     let whole = name == "ratking_scrap_grenade_explode.vpcf";
                     let part = |p: &str| whole || name == format!("ratking_scrap_grenade_explode_{p}.vpcf");
                     if whole || name.starts_with("ratking_scrap_grenade_explode_") {
-                        let (p, a, s) = (f(p0), age as f32, self.el as u32);
+                        let (p, a, s) = (f(p0), age as f32, self.seed);
                         if part("sparks") {
                             grenade_sparks(p, a, s, out);
                         }
                         if part("burst") {
                             grenade_burst(p, a, s ^ 0x5bd1_e995, out);
                         }
-                        if part("model") {
-                            grenade_scrap(p, a, s ^ 0x1b87_3593, out);
+                        if scrap_cards && part("model") {
+                            let tint = [255.0, 171.0, 118.0].map(|c| crate::vmat::srgb_to_linear(c / 255.0));
+                            grenade_scrap(p, a, s ^ 0x1b87_3593, |piece| out.push(Sprite {
+                                pos: piece.pos,
+                                size: 9.0 * piece.scale,
+                                colour: [tint[0], tint[1], tint[2], 4.0],
+                                axis: [0.0; 4],
+                            }));
                         }
-                        // shortcut: the parent's own sprite, its sphere and light children are
-                        // still the generic flash below; read their vpcfs when a plate needs them.
-                        if !whole {
-                            continue;
-                        }
+                        // The parent still approximates its own shards and sphere with the flash below.
+                        if !whole { continue; }
                     }
                     // Scrap cards hang in the air about twice as long as the sparks.
                     let life = lifetime(self.kind) * if name.contains("model") { 2.0 } else { 1.0 };
