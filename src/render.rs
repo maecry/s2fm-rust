@@ -1355,6 +1355,7 @@ struct G {
     // The effects' ground decals (effects::Decal), three rows each: [centre, radius], [colour,
     // opacity], [yaw, age]; kind k = decal k. Unused ones have opacity 0.
     decals: array<vec4<f32>, 9>,
+    projection_count: vec4<f32>,
 };
 struct M {
     base: vec4<f32>, emissive: vec4<f32>, p: vec4<f32>, win: vec4<f32>, glow3: vec4<f32>,
@@ -1656,7 +1657,10 @@ fn effect_light_sums(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, ro
 // beam_flame_shape's luma and alpha (effects::FLAME_TEXTURE).
 @group(0) @binding(35) var flame_t: texture_2d<f32>;
 @group(0) @binding(36) var yellowflare_t: texture_2d<f32>;
-struct Decaled { albedo: vec3<f32>, rough: f32, n: vec3<f32> }
+@group(0) @binding(37) var crater_t: texture_2d<f32>;
+@group(0) @binding(38) var<storage, read> projections: array<vec4<f32>>;
+@group(0) @binding(39) var ground_emission_t: texture_2d<f32>;
+struct Decaled { albedo: vec3<f32>, rough: f32, n: vec3<f32>, emission: f32 }
 fn ground_decals(p: vec3<f32>, n0: vec3<f32>, albedo0: vec3<f32>, rough0: f32) -> Decaled {
     var albedo = albedo0;
     var rough = rough0;
@@ -1693,7 +1697,32 @@ fn ground_decals(p: vec3<f32>, n0: vec3<f32>, albedo0: vec3<f32>, rough0: f32) -
         albedo = mix(albedo, b.rgb, o);
         rough = mix(rough, 0.502, o);
     }
-    return Decaled(albedo, rough, n);
+    var emission = 0.0;
+    for (var k = 0u; k < u32(g.projection_count.x); k++) {
+        let box = projections[3u * k];
+        let props = projections[3u * k + 1u];
+        let d = p - box.xyz;
+        if (abs(d.z) > 150.0) { continue; }
+        let cs = cos(props.x);
+        let sn = sin(props.x);
+        let uv = vec2<f32>(-dot(d.xy, vec2<f32>(cs, sn)), dot(d.xy, vec2<f32>(-sn, cs))) / (2.0 * box.w) + 0.5;
+        if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { continue; }
+        let tint = projections[3u * k + 2u].rgb;
+        if (props.z == 3.0) {
+            let alpha = textureSampleLevel(crater_t, sky_s, uv, 0.0).r * props.y
+                * (0.01 + 0.99 * saturate(n.z));
+            albedo = mix(albedo, tint, alpha);
+            rough = mix(rough, 1.0, alpha);
+            emission *= 1.0 - alpha;
+        } else {
+            let alpha = textureSampleLevel(decal1_t, sky_s, uv, 0.0).r * props.y
+                * (0.1 + 0.9 * saturate(n.z));
+            albedo = mix(albedo, tint, alpha);
+            rough = mix(rough, 0.502, alpha);
+            emission = mix(emission, props.w * textureSampleLevel(ground_emission_t, sky_s, uv, 0.0).r, alpha);
+        }
+    }
+    return Decaled(albedo, rough, n, emission);
 }
 struct EnvSpec { c: vec3<f32>, norm: f32, acc: f32 }
 // The deferred lighting shader's env map loop: front to back, each map taking smoothstep(its
@@ -2104,11 +2133,13 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     let tn = textureSample(t_nrm, s, uvl).xyz * 2.0 - 1.0;
     var n = normalize(tt * tn.x + bb * tn.y + nn * tn.z);
     // The effects' ground decals write the G-buffer of world surfaces before lighting.
+    var ground_emission = 0.0;
     if (i.actor < 0.0 && !win) {
         let dc = ground_decals(i.w, n, base.rgb, rough);
         base = vec4<f32>(dc.albedo, base.a);
         rough = dc.rough;
         n = dc.n;
+        ground_emission = dc.emission;
     }
     let v = normalize(g.eye.xyz - i.w);
     let l = -normalize(g.sun_dir.xyz);
@@ -2218,7 +2249,7 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
         col += wglow;
     } else {
         // environment_simple's self-illum: G-buffer saturate(z * 0.1), lit as albedo * it * 10.
-        col += emit + lemit + select(vec3<f32>(0.0), base.rgb * saturate(i.c.a * 0.1) * 10.0, simple);
+        col += emit + lemit + ground_emission * base.rgb + select(vec3<f32>(0.0), base.rgb * saturate(i.c.a * 0.1) * 10.0, simple);
     }
     if (g.vig.w > 1.5 && g.vig.w < 2.5) {
         // S2FM_DEBUG=light: emitted light only, windows red, other emissives green.
@@ -3307,6 +3338,9 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
             tex_entry(34, true),
             tex_entry(35, true),
             tex_entry(36, true),
+            tex_entry(37, true),
+            storage(38, wgpu::ShaderStages::FRAGMENT),
+            tex_entry(39, true),
             wgpu::BindGroupLayoutEntry {
                 binding: 23,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3414,6 +3448,13 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
                 count: None,
             },
         ],
+    });
+    let projection_slots: usize = systems.iter().map(|s| s.grenade_projection_slots(doc, &ch)).sum();
+    let projection_buffer = d.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("grenade ground projections"),
+        size: projection_slots.max(1) as u64 * 48,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
     });
     let gbuf = d.create_buffer(&wgpu::BufferDescriptor {
         label: None,
@@ -3945,6 +3986,18 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
             wgpu::BindGroupEntry {
                 binding: 36,
                 resource: wgpu::BindingResource::TextureView(&flare_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 37,
+                resource: wgpu::BindingResource::TextureView(&decal_views[2]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 38,
+                resource: projection_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 39,
+                resource: wgpu::BindingResource::TextureView(&decal_views[3]),
             },
         ],
     });
@@ -4912,6 +4965,19 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
                             x, y, z, d.radius, r, gg, b, d.opacity, d.yaw, d.age, 0.0, 0.0,
                         ]
                     }));
+                }
+                let mut projections = Vec::new();
+                decals.sort_by_key(|d| d.tex);
+                for d in decals.iter().filter(|d| d.tex >= 3) {
+                    projections.extend(d.centre);
+                    let emission = if d.tex == 4 { crate::effects::grenade_ground_emission(d.age) } else { 0.0 };
+                    projections.extend([d.radius, d.yaw, d.opacity, d.tex as f32, emission]);
+                    projections.extend(d.colour);
+                    projections.push(0.0);
+                }
+                g.extend([(projections.len() / 12) as f32, 0.0, 0.0, 0.0]);
+                if !projections.is_empty() {
+                    gpu.queue.write_buffer(&projection_buffer, 0, bytes(&projections));
                 }
                 gpu.queue.write_buffer(&gbuf, 0, bytes(&g));
                 if posed > 0 {
