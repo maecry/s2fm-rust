@@ -814,12 +814,20 @@ fn thrown(
     Some((p, m.map(|c| c / last)))
 }
 
-/// A direction from C_INIT_CreateWithinSphereTransform: uniform on the sphere, or (its
-/// m_vecDistanceBiasAbs [0 0 1]) the upper half.
+/// C_INIT_CreateWithinSphereTransform (particles.dll, sub_1801312F0): bias the uniform
+/// samples away from zero, then reflect z for m_vecDistanceBiasAbs [0 0 1].
+/// shortcut: callers still supply hash samples instead of the collection's random stream.
 fn sphere_dir(h1: f32, h2: f32, upper: bool) -> [f32; 3] {
-    let z = if upper { h1 } else { 2.0 * h1 - 1.0 };
-    let (s, a) = ((1.0 - z * z).max(0.0).sqrt(), h2 * std::f32::consts::TAU);
+    let z = 2.0 * (h1 * 0.9999 + 0.0001) - 1.0;
+    let z = if upper { z.abs() } else { z };
+    let s = (1.0 - z * z).max(0.0).sqrt();
+    let a = (h2 * 0.9999 + 0.0001) * std::f32::consts::TAU;
     [s * a.cos(), s * a.sin(), z]
+}
+
+/// The initializer interpolates its two radius inputs with pow(sample, 1/3).
+fn sphere_radius(sample: f32, min: f32, max: f32) -> f32 {
+    min + (max - min) * (sample * 0.9999 + 0.0001).cbrt()
 }
 
 /// A C_OP_RenderTrails streak as shape 1 (additive): its head at `pos`, `len` behind it along
@@ -863,7 +871,7 @@ fn grenade_sparks(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
         }
         let x = age / life;
         let d = sphere_dir(h(2), h(3), true);
-        let r0 = 1.0 + h(4);
+        let r0 = sphere_radius(h(4), 1.0, 2.0);
         let sp = 300.0 + 450.0 * h(5);
         let v = [d[0] * sp, d[1] * sp, d[2] * sp + 100.0 + 400.0 * h(6)];
         let Some((p, vel)) = thrown(d.map(|c| c * r0), v, age, 0.9, -1000.0, None) else {
@@ -912,7 +920,7 @@ fn grenade_burst(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
         }
         let x = age / life;
         let d = sphere_dir(h(2), h(3), false);
-        let r0 = 1.0 + h(4);
+        let r0 = sphere_radius(h(4), 1.0, 2.0);
         let sp = 150.0 + 150.0 * h(5);
         let v = [d[0] * sp, d[1] * sp, d[2] * sp + 200.0 + 300.0 * h(6)];
         let start = [d[0] * r0, d[1] * r0, d[2] * r0 + 10.0 + 10.0 * h(7)];
@@ -1014,7 +1022,7 @@ fn grenade_scrap(p0: [f32; 3], age: f32, seed: u32, mut emit: impl FnMut(Scrap))
         }
         let x = age / life;
         let d = sphere_dir(h(2), h(3), true);
-        let r0 = 10.0 + 10.0 * h(4);
+        let r0 = sphere_radius(h(4), 10.0, 20.0);
         let sp = 75.0 + 375.0 * h(5);
         let v = [d[0] * sp, d[1] * sp, d[2] * sp + 150.0 + 200.0 * h(6)];
         let start = [d[0] * r0, d[1] * r0, d[2] * r0 + 10.0 + 20.0 * h(7)];
