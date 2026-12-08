@@ -3,6 +3,8 @@
 pub mod actors;
 pub mod bake;
 #[cfg(feature = "render")]
+mod cloth;
+#[cfg(feature = "render")]
 pub mod cubemaps;
 pub mod dmx;
 #[cfg(feature = "render")]

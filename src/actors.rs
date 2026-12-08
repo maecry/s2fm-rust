@@ -19,6 +19,7 @@ pub struct Actor {
     /// Per skin joint: its bone, and the matrix from rest-pose Source inches (model space)
     /// to the joint's space in Source units (inverse bind matrix, scaled).
     joints: Vec<(Option<usize>, [f64; 16])>,
+    cloth: Option<crate::cloth::Cloth>,
 }
 
 /// Rest-pose Source inches -> glTF metres: (x, y, z) = (y, z, x) * 0.0254, column-major.
@@ -154,7 +155,16 @@ fn load(doc: &Doc, m: usize, glb: &Path) -> Result<Actor, String> {
             )
         })
         .collect();
+    let cloth = if matches!(doc.elements[m].get("evaluateProceduralBones"), Some(Value::Bool(true))) {
+        crate::cloth::Cloth::load(glb, &joint_names).unwrap_or_else(|e| {
+            eprintln!("{e}: drawing the keyed pose");
+            None
+        })
+    } else {
+        None
+    };
     Ok(Actor {
+        cloth,
         glb: glb.to_path_buf(),
         visible,
         tr,
@@ -216,12 +226,16 @@ impl Actor {
             let up = parent.map_or(&model, |p| &world[p]);
             world.push(mat_mul(up, &local));
         }
+        let start = out.len();
         for (bone, bind) in &self.joints {
             let m = match bone {
                 Some(b) => mat_mul(&world[*b], bind),
                 None => model,
             };
             out.extend(m.map(|x| x as f32));
+        }
+        if let Some(cloth) = &self.cloth {
+            cloth.project(&mut out[start..]);
         }
     }
 }

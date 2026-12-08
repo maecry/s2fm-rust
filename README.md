@@ -32,6 +32,10 @@ s2fm render  <session.dmx> <out-dir> --assets <dir> [--check]
   - Set `S2FM_FRAMES=6,990` to draw only those frames.
   - `--assets` is a folder of Source2Viewer glTF/PNG exports of the maps, models and
     materials the session uses. The game's files are not included here.
+  - For the Rat King's cloak, dump the model's PHYS block with Source2Viewer CLI
+    (`-b PHYS`), then run `python tools/export_cloth.py phys.txt cloak_vm ratking.cloth.json`.
+    Place the JSON beside `ratking.glb`. When the session enables procedural bones,
+    the renderer applies the exported rod lengths and attachment limits to the keyed pose.
 
 ## Editor
 
