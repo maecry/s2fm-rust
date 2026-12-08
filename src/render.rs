@@ -2877,7 +2877,7 @@ fn rope_lookup(x: f32, layers: f32) -> f32 {
 // luminance is over the threshold, a surface's bloom amount b (the alpha) standing in for it as
 // 20b, its colour scaled by 20b; then a pyramid of 2x box downsamples summed back up with the
 // vpost's blur weights (m_flBlurWeight, one per level).
-// shortcut: Valve blurs each level with gaussian_bloom_blur.vfx; tent upsampling stands in for it.
+// gaussian_bloom_blur.vfx filters each weighted level in two separable passes before combining.
 const BLOOM: &str = r#"
 @group(0) @binding(0) var a: texture_2d<f32>;
 @group(0) @binding(1) var b: texture_2d<f32>;
@@ -2903,6 +2903,26 @@ const BLOOM: &str = r#"
 }
 @fragment fn down(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     return textureSampleLevel(a, s, p.xy * 2.0 / vec2<f32>(textureDimensions(a)), 0.0);
+}
+fn gaussian(p: vec2<f32>, axis: vec2<f32>) -> vec4<f32> {
+    // gaussian_bloom_blur.vfx, D_BLUR_PASS 1 and 2. Bilinear taps combine adjacent texels.
+    let offsets = array<f32, 4>(-2.196197, -0.43006313, 1.0, 2.196197);
+    let weights = array<f32, 4>(0.121597, 0.529213, 0.227595, 0.121597);
+    let dims = vec2<f32>(textureDimensions(a));
+    var rgb = vec3<f32>(0.0);
+    for (var i = 0u; i < 4u; i++) {
+        let at = min(p + axis * offsets[i], dims - 0.5);
+        // The source sampler's transparent black border attenuates the first bilinear texel.
+        let edge = saturate(at + 0.5);
+        rgb += textureSampleLevel(a, s, at / dims, 0.0).rgb * (weights[i] * edge.x * edge.y);
+    }
+    return vec4<f32>(rgb, 1.0);
+}
+@fragment fn blur_x(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    return gaussian(p.xy, vec2<f32>(1.0, 0.0));
+}
+@fragment fn blur_y(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    return gaussian(p.xy, vec2<f32>(0.0, 1.0));
 }
 @fragment fn up(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let uv = p.xy / vec2<f32>(textureDimensions(a));
@@ -4601,6 +4621,8 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
         bloom_pipe("down"),
         bloom_pipe("up"),
         bloom_pipe("top"),
+        bloom_pipe("blur_x"),
+        bloom_pipe("blur_y"),
     ];
 
     fit_gpu_buffers(&mut meshes, d.limits().max_buffer_size)?;
@@ -4697,6 +4719,13 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
     let mut bloom_passes = vec![(0, bloom_bind(&resolved, &resolved, 0.0), &down[0])];
     for k in 1..n {
         bloom_passes.push((1, bloom_bind(&down[k - 1], &down[k - 1], 0.0), &down[k]));
+    }
+    // Reuse each level's sum target as scratch while it is still empty.
+    for k in 0..n {
+        if BLOOM_WEIGHTS[k] > 0.0 {
+            bloom_passes.push((4, bloom_bind(&down[k], &down[k], 0.0), &up[k]));
+            bloom_passes.push((5, bloom_bind(&up[k], &up[k], 0.0), &down[k]));
+        }
     }
     // The coarsest level has no coarser one under it.
     bloom_passes.push((
