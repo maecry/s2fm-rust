@@ -53,7 +53,7 @@ pub fn kind(file: &str) -> Option<Kind> {
         Kind::Aura
     } else if has("ground_dark") || has("scorch") {
         Kind::Scorch
-    } else if has("ground") && has("projected") {
+    } else if name == ANTICIPATION || (has("ground") && has("projected")) {
         Kind::Ring
     } else if has("muzzle_flash") {
         Kind::Muzzle
@@ -109,9 +109,9 @@ pub struct System {
 }
 
 impl System {
-    pub fn grenade_projection_slots(&self, doc: &Doc, ch: &Channels) -> usize {
+    pub fn projection_slots(&self, doc: &Doc, ch: &Channels) -> usize {
         let children = if self.file.ends_with(GRENADE) { 2 } else { 1 };
-        if self.file.ends_with(CRATER) || self.file.ends_with(GROUND_FLASH) || self.file.ends_with(GRENADE) {
+        if [CRATER, GROUND_FLASH, GRENADE, ANTICIPATION].iter().any(|f| self.file.ends_with(f)) {
             children * spans(&ch.switches(doc, self.el, "emitting")).len()
         } else {
             0
@@ -190,14 +190,16 @@ pub const OOZE_TEXTURES: [&str; 3] = [
 ];
 
 /// Translucency maps for the banner, its bright ring and the grenade crater, followed by
-/// the bright ring's self-illumination mask.
-pub const DECAL_TEXTURES: [&str; 4] = [
+/// the bright ring's self-illumination mask and the anticipation decal's translucency.
+pub const DECAL_TEXTURES: [&str; 5] = [
     "materials/particle/abilities/ratking/ratking_standard_bearer_aura_caster_ground_projected_psd_e2fd9b28_Translucency.png",
     "materials/particle/abilities/ratking/ratking_standard_bearer_aura_caster_ground_projected_bright_psd_c30134f0_Translucency.png",
     "materials/particle/ground/ground_crater_trans_psd_70574a19_Translucency.png",
     "materials/particle/abilities/ratking/ratking_standard_bearer_aura_caster_ground_projected_bright_psd_e4a346cc_SelfIllumMask.png",
+    "materials/particle/ground/ground_network_png_5f72a86a_Translucency.png",
 ];
 
+const ANTICIPATION: &str = "ratking_standard_bearer_anticipation.vpcf";
 const GRENADE: &str = "ratking_scrap_grenade_explode.vpcf";
 const GROUND_FLASH: &str = "ratking_scrap_grenade_explode_ground_projected.vpcf";
 const CRATER: &str = "ratking_scrap_grenade_explode_ground_dark_projected.vpcf";
@@ -207,6 +209,7 @@ const CRATER: &str = "ratking_scrap_grenade_explode_ground_dark_projected.vpcf";
 /// (linear) and roughness toward 0.502 by `opacity` times their texture
 /// (`DECAL_TEXTURES[tex]`); kind 2 is the ooze (`OOZE_TEXTURES`, see render.rs), `age` (s)
 /// driving its ripples. Kinds 3 and 4 project the grenade's crater and bright ring.
+/// Kind 5 projects the banner anticipation material with its 400-unit depth.
 #[derive(Clone, Copy, Debug)]
 pub struct Decal {
     pub centre: [f32; 3],
@@ -2259,6 +2262,44 @@ impl System {
     /// it 57 degrees round at the banner plate (7.7 s in), where SFM shows it unturned (grid
     /// 0.429 turned, 0.397 not); find the curve's real input before turning it.
     pub fn decals(&self, doc: &Doc, ch: &Channels, t: f64, out: &mut Vec<Decal>) {
+        if self.file.ends_with(ANTICIPATION) {
+            // One projected particle at CP0 + (0, 0, 50), with a two-second lifetime.
+            const RADIUS: &[Key] = &[
+                [0.0, 0.0, 20.544554, 20.544554],
+                [0.048675, 1.0, 1.146673, 1.146673],
+                [0.872088, 1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0, 0.0],
+            ];
+            let stops = [
+                (0.0, [238.0, 222.0, 184.0]),
+                (0.348837, [241.0, 132.0, 9.0]),
+                (0.935401, [41.0, 19.0, 7.0]),
+            ];
+            for (start, _) in spans(&ch.switches(doc, self.el, "emitting")) {
+                let age = (t - start) as f32;
+                if age <= 0.0 || age >= 2.0 { continue; }
+                let Some(origin) = self.point(doc, ch, 0, start) else { continue };
+                let mut centre = origin.map(|x| x as f32);
+                centre[2] += 50.0;
+                let x = age / 2.0;
+                let i = usize::from(x >= stops[1].0);
+                let (a, lo) = stops[i];
+                let (b, hi) = stops[i + 1];
+                let w = ((x - a) / (b - a)).clamp(0.0, 1.0);
+                let colour = std::array::from_fn(|j| crate::vmat::srgb_to_linear((lo[j] + (hi[j] - lo[j]) * w) / 255.0));
+                out.push(Decal {
+                    centre,
+                    radius: 55.0 * curve(RADIUS, x),
+                    colour,
+                    age,
+                    opacity: 1.0,
+                    // shortcut: authored random roll sampled with the renderer's seeded hash.
+                    yaw: hash(self.seed) * std::f32::consts::TAU,
+                    tex: 5,
+                });
+            }
+            return;
+        }
         let parent = self.file.ends_with(GRENADE);
         let dark = parent || self.file.ends_with(CRATER);
         let bright = parent || self.file.ends_with(GROUND_FLASH);
@@ -2657,7 +2698,7 @@ impl System {
                     }
                 }
                 Kind::Ring => {
-                    if self.file.ends_with(GROUND_FLASH) { continue; }
+                    if self.file.ends_with(GROUND_FLASH) || self.file.ends_with(ANTICIPATION) { continue; }
                     let life = lifetime(Kind::Ring);
                     if age > life {
                         continue;

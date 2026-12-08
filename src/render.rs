@@ -1697,6 +1697,7 @@ fn effect_light_sums(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, ro
 @group(0) @binding(37) var crater_t: texture_2d<f32>;
 @group(0) @binding(38) var<storage, read> projections: array<vec4<f32>>;
 @group(0) @binding(39) var ground_emission_t: texture_2d<f32>;
+@group(0) @binding(42) var ground_network_t: texture_2d<f32>;
 struct Decaled { albedo: vec3<f32>, rough: f32, n: vec3<f32>, emission: f32 }
 fn ground_decals(p: vec3<f32>, n0: vec3<f32>, albedo0: vec3<f32>, rough0: f32) -> Decaled {
     var albedo = albedo0;
@@ -1739,13 +1740,18 @@ fn ground_decals(p: vec3<f32>, n0: vec3<f32>, albedo0: vec3<f32>, rough0: f32) -
         let box = projections[3u * k];
         let props = projections[3u * k + 1u];
         let d = p - box.xyz;
-        if (abs(d.z) > 150.0) { continue; }
+        if (abs(d.z) > select(150.0, 200.0, props.z == 5.0)) { continue; }
         let cs = cos(props.x);
         let sn = sin(props.x);
         let uv = vec2<f32>(-dot(d.xy, vec2<f32>(cs, sn)), dot(d.xy, vec2<f32>(-sn, cs))) / (2.0 * box.w) + 0.5;
         if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { continue; }
         let tint = projections[3u * k + 2u].rgb;
-        if (props.z == 3.0) {
+        if (props.z == 5.0) {
+            let alpha = textureSampleLevel(ground_network_t, sky_s, uv, 0.0).r * props.y;
+            albedo = mix(albedo, tint, alpha);
+            rough = mix(rough, 0.501961, alpha);
+            emission = mix(emission, 1.0, alpha);
+        } else if (props.z == 3.0) {
             let alpha = textureSampleLevel(crater_t, sky_s, uv, 0.0).r * props.y
                 * (0.01 + 0.99 * saturate(n.z));
             albedo = mix(albedo, tint, alpha);
@@ -3457,6 +3463,7 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
             tex_entry(39, true),
             tex_entry(40, true),
             tex_entry(41, true),
+            tex_entry(42, true),
             wgpu::BindGroupLayoutEntry {
                 binding: 23,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3565,7 +3572,7 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
             },
         ],
     });
-    let projection_slots: usize = systems.iter().map(|s| s.grenade_projection_slots(doc, &ch)).sum();
+    let projection_slots: usize = systems.iter().map(|s| s.projection_slots(doc, &ch)).sum();
     let projection_buffer = d.create_buffer(&wgpu::BufferDescriptor {
         label: Some("grenade ground projections"),
         size: projection_slots.max(1) as u64 * 48,
@@ -4117,6 +4124,10 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
             wgpu::BindGroupEntry {
                 binding: 40,
                 resource: wgpu::BindingResource::TextureView(&sparks_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 42,
+                resource: wgpu::BindingResource::TextureView(&decal_views[4]),
             },
             wgpu::BindGroupEntry {
                 binding: 41,
