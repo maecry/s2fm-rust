@@ -2289,7 +2289,8 @@ impl System {
                 let colour = std::array::from_fn(|j| crate::vmat::srgb_to_linear((lo[j] + (hi[j] - lo[j]) * w) / 255.0));
                 out.push(Decal {
                     centre,
-                    radius: 55.0 * curve(RADIUS, x),
+                    // PF_TYPE_LITERAL returns 50 directly despite the serialized MULT mapping.
+                    radius: 50.0 * curve(RADIUS, x),
                     colour,
                     age,
                     opacity: 1.0,
