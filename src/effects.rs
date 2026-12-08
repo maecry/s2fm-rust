@@ -645,7 +645,9 @@ fn explode_streaks(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<S
         let x = age / life;
         let a = h(2) * std::f32::consts::TAU;
         let dir = [a.cos(), a.sin()];
-        let d = 0.3 * size * h(3);
+        // DistanceBias [1, 1, 0] flattens the normalized direction. The radius
+        // still uses CreateWithinSphereTransform's volume sample.
+        let d = sphere_radius(h(3), 0.0, 0.3 * size);
         let mut p = [
             d * dir[0] - 5.0 + 10.0 * h(4),
             d * dir[1] - 5.0 + 10.0 * h(5),
@@ -2531,7 +2533,15 @@ impl System {
                         let size = self.point(doc, ch, 1, t).map_or(300.0, |c| c[0] as f32);
                         explode_dust(f(p0), size, age as f32, self.el as u32, out);
                         explode_beam(f(p0), age as f32, out);
-                        explode_streaks(f(p0), size, age as f32, self.el as u32, out);
+                        // The collection adds 129 per child before creating it.
+                        // streak_water is the ninth child and has no children itself.
+                        let streak_seed = if self.seed == 0 {
+                            // A zero input asks the engine for a fresh seed. Keep repeated exports stable.
+                            self.el as u32
+                        } else {
+                            self.seed.wrapping_add(9 * 129)
+                        };
+                        explode_streaks(f(p0), size, age as f32, streak_seed, out);
                         explode_splash(f(p0), size, age as f32, self.el as u32, out);
                         explode_spray(f(p0), age as f32, self.el as u32, out);
                         explode_froth(f(p0), age as f32, self.el as u32 ^ 0x68e3_1da4, out);
