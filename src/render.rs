@@ -321,9 +321,10 @@ fn layer_albedo(file: &Path, vmat: &Json) -> Option<([[f32; 4]; 3], Option<PathB
 /// (1: the colour tint masked, 2: the vertex colour, 4: the world overlay, 8: inverted)],
 /// reveal [offset, softness, invert, on uv1], its average colour (set when decoded), its and
 /// its reveal's UV transforms, [tint mask contrast, brightness, vertex colour strength, world
-/// overlay strength], [roughness contrast, brightness].
-/// Row 3's w holds the layer's metalness.
-/// shortcut: the upper layers' normals and self-illum, and their border effects
+/// overlay strength], [roughness contrast, brightness, normal strength].
+/// Row 3's w holds the layer's metalness. The first upper layer's row 7 also
+/// carries the base layer's normal strength plus one in w.
+/// shortcut: the upper layers' self-illum and their border effects
 /// (g_bBorderEffectsN), are left out; add them if blended walls read wrong up close.
 struct Layers {
     base: Option<PathBuf>,
@@ -408,6 +409,8 @@ fn layers(file: &Path, vmat: &Json) -> Layers {
     l.base = tex("g_tColor1");
     l.rows[0] = misc(1);
     l.rows[1] = uvt("g_vScaleRotationTranslation1");
+    // Zero identifies materials outside the environment layer shader family.
+    l.rows[2 + 7][3] = num("g_fLayerNormalStrength1", 1.0) + 1.0;
     if shader != "environment_blend.vfx" {
         return l;
     }
@@ -459,7 +462,7 @@ fn layers(file: &Path, vmat: &Json) -> Layers {
             &k("g_vLayerRoughnessContrastBrightness"),
             [1.0, 0.0, 0.0, 0.0],
         );
-        r[7] = [rc, rb, 0.0, 0.0];
+        r[7][..3].copy_from_slice(&[rc, rb, num(&k("g_fLayerNormalStrength"), 1.0)]);
         l.upper[n as usize - 2] = [
             colour,
             tex(&k("g_tRevealMask")),
@@ -1114,8 +1117,7 @@ fn windows(mats: &mut [Material], dir: &Path) {
     }
 }
 
-/// Mip chain of an image, its largest side at most MAX_TEX: BC3 blocks when its size is a
-/// multiple of 4 (a quarter of the GPU memory), RGBA8 otherwise; see `is_bc`.
+/// Mip chain of BC3 blocks or RGBA8 pixels, its largest side at most MAX_TEX.
 type Mips = Vec<(u32, u32, Vec<u8>)>;
 
 /// Whether `mips` holds BC3 blocks: one byte per texel at the top level (RGBA8 has four).
@@ -1172,7 +1174,7 @@ fn bc3(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
 }
 
 /// The image at `path`, halved until its largest side is at most `cap`.
-fn decode(path: &Path, cap: u32) -> Option<Mips> {
+fn decode(path: &Path, cap: u32, compress: bool) -> Option<Mips> {
     let mut img = match path.extension().and_then(|e| e.to_str()) {
         Some(e @ ("layer1" | "layer2" | "layer3" | "layer4")) => crate::vmat::layer(
             &path.with_extension("vmat"),
@@ -1194,7 +1196,7 @@ fn decode(path: &Path, cap: u32) -> Option<Mips> {
         let next = half(last);
         mips.push(next);
     }
-    let bc = mips[0].width() % 4 == 0 && mips[0].height() % 4 == 0;
+    let bc = compress && mips[0].width() % 4 == 0 && mips[0].height() % 4 == 0;
     Some(
         mips.into_iter()
             .map(|m| {
@@ -1224,7 +1226,7 @@ fn half(img: &image::RgbaImage) -> image::RgbaImage {
 }
 
 /// Decodes every path on all cores.
-fn decode_all(paths: &[(PathBuf, u32)]) -> HashMap<PathBuf, Option<Mips>> {
+fn decode_all(paths: &[(PathBuf, (u32, bool))]) -> HashMap<PathBuf, Option<Mips>> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|sc| {
@@ -1234,10 +1236,10 @@ fn decode_all(paths: &[(PathBuf, u32)]) -> HashMap<PathBuf, Option<Mips>> {
                     let mut out = Vec::new();
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some((p, cap)) = paths.get(i) else {
+                        let Some((p, (cap, compress))) = paths.get(i) else {
                             break out;
                         };
-                        out.push((p.clone(), decode(p, *cap)));
+                        out.push((p.clone(), decode(p, *cap, *compress)));
                     }
                 })
             })
@@ -2018,6 +2020,14 @@ fn uvx(uv: vec2<f32>, t: vec4<f32>) -> vec2<f32> {
     let p = uv + t.zw;
     return vec2<f32>(t.y * p.x - t.x * p.y, t.x * p.x + t.y * p.y);
 }
+// The exported PNG stores Decode_HemiOct's XYZ. The environment shader flips
+// tangent Y in DecodeHemiOctahedronNormal and blends slopes in GetSurfaceGradient.
+fn layer_slope(texel: vec3<f32>, strength: f32) -> vec2<f32> {
+    let n = texel * 2.0 - 1.0;
+    let z = max(abs(n.z), max(abs(n.x), abs(n.y)) / 128.0);
+    if (z == 0.0) { return vec2<f32>(0.0); }
+    return vec2<f32>(n.x, -n.y) * (strength / z);
+}
 // An upper layer of environment_blend (rows `r`, see `layers`): its colour after correction, tint,
 // vertex colour vc and world overlay factor ofac, and the reveal threshold its weight must pass.
 fn upper(tc: texture_2d<f32>, tr: texture_2d<f32>, r: array<vec4<f32>, 8>, uv: vec2<f32>,
@@ -2125,10 +2135,10 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     let w3 = select(0.0, reveal(i.blend, u3.w, m.l3[2].y), m.l3[0].w > 0.5);
     c1 = mix(mix(c1, u2.rgb, w2), u3.rgb, w3);
     // Their roughness, on the colour's UV, blended into the G-buffer's like the colour.
-    let rn2 = textureSample(t_nr2, s, uvx(i.uv, m.l2[4])).a;
-    let rn3 = textureSample(t_nr3, s, uvx(i.uv, m.l3[4])).a;
-    let rough2 = saturate((rn2 - 0.5 + m.l2[7].y) * m.l2[7].x + 0.5);
-    let rough3 = saturate((rn3 - 0.5 + m.l3[7].y) * m.l3[7].x + 0.5);
+    let nr2 = textureSample(t_nr2, s, uvx(i.uv, m.l2[4]));
+    let nr3 = textureSample(t_nr3, s, uvx(i.uv, m.l3[4]));
+    let rough2 = saturate((nr2.a - 0.5 + m.l2[7].y) * m.l2[7].x + 0.5);
+    let rough3 = saturate((nr3.a - 0.5 + m.l3[7].y) * m.l3[7].x + 0.5);
     // The vertex alpha is opacity, except where it carries environment_blend's layer weight,
     // and the base alpha where it holds the tint mask.
     let opaque = (tbits & 72u) != 0u;
@@ -2173,7 +2183,14 @@ fn overlay_tex(w: vec3<f32>, k: i32) -> vec3<f32> {
     if (!front && i.hull < 0.5) { nn = -nn; }
     let tt = normalize(i.t.xyz - nn * dot(nn, i.t.xyz));
     let bb = cross(nn, tt) * i.t.w;
-    let tn = textureSample(t_nrm, s, uvl).xyz * 2.0 - 1.0;
+    let base_normal = textureSample(t_nrm, s, uvl).xyz;
+    var tn = base_normal * 2.0 - 1.0;
+    if (m.l2[7].w > 0.0) {
+        let slope1 = layer_slope(base_normal, m.l2[7].w - 1.0);
+        let slope2 = layer_slope(nr2.rgb, m.l2[7].z);
+        let slope3 = layer_slope(nr3.rgb, m.l3[7].z);
+        tn = vec3<f32>(mix(mix(slope1, slope2, w2), slope3, w3), 1.0);
+    }
     var n = normalize(tt * tn.x + bb * tn.y + nn * tn.z);
     // The effects' ground decals write the G-buffer of world surfaces before lighting.
     var ground_emission = 0.0;
@@ -3297,17 +3314,21 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
         .collect();
     // Each image no larger than the most screen its surfaces ever cover (between 256 and
     // MAX_TEX), so far-off materials do not fill GPU memory.
-    let mut caps: HashMap<PathBuf, u32> = HashMap::new();
+    let mut caps = HashMap::new();
     for d in meshes.iter().flat_map(|m| &m.draws) {
         let cap = (d.4.min(MAX_TEX as f32) as u32)
             .next_power_of_two()
             .clamp(256, MAX_TEX);
-        for p in mats[d.0].images.iter().flatten() {
-            let c = caps.entry(p.clone()).or_default();
-            *c = (*c).max(cap);
+        for (slot, path) in mats[d.0].images.iter().enumerate() {
+            let Some(p) = path else { continue };
+            let (size, compress) = caps.entry(p.clone()).or_insert((0u32, true));
+            *size = (*size).max(cap);
+            // BC3's 5:6:5 colour endpoints quantize the subtle slopes in layer normals.
+            let layer_base_normal = slot == 1 && mats[d.0].params[14 + 7][3] > 0.0;
+            *compress &= !layer_base_normal && !matches!(slot, 9 | 10);
         }
     }
-    let paths: Vec<(PathBuf, u32)> = caps.into_iter().collect();
+    let paths: Vec<_> = caps.into_iter().collect();
     if viewport.as_ref().is_some_and(|v| v.cancelled()) { return Ok(String::new()); }
     if let Some(v) = viewport.as_deref_mut() { v.progress("Decoding materials and textures..."); }
     let images = decode_all(&paths);
@@ -5484,7 +5505,10 @@ mod tests {
         let vmat = serde_json::json!({
             "ShaderName": "environment_blend.vfx",
             "IntParams": {"F_LAYER_COUNT": 1, "g_nWorldOverlayTintMask3": 2, "g_bModelTint2": 0},
-            "FloatParams": {"g_flRevealSoftness3": 0.0, "g_flRevealOffset2": -0.95},
+            "FloatParams": {
+                "g_flRevealSoftness3": 0.0, "g_flRevealOffset2": -0.95,
+                "g_fLayerNormalStrength1": 0.0, "g_fLayerNormalStrength2": 0.5
+            },
             "VectorParams": {
                 "g_vScaleRotationTranslation1": [0.5, 90.0, 1.0, 0.0],
                 "g_vAlbedoContrastSaturationBrightness2": [1.0, 1.0, 0.61, 0.0],
@@ -5508,6 +5532,8 @@ mod tests {
         assert_eq!(l2[0], [1.0, 1.0, 0.61, 1.0]);
         assert_eq!(l2[2], [-0.95, 0.125, 0.0, 0.0]);
         assert_eq!(l2[6][2], 0.0, "no model tint");
+        assert_eq!((l2[7][2], l3[7][2]), (0.5, 1.0));
+        assert_eq!(l2[7][3], 1.0, "flat base layer");
         // All masks on by default; layer 3's world overlay inverted.
         assert_eq!((l2[1][3], l3[1][3]), (7.0, 15.0));
         assert_eq!(l3[2][1], 0.0);
