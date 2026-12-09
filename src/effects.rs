@@ -1050,12 +1050,18 @@ fn grenade_scrap(p0: [f32; 3], age: f32, seed: u32, mut emit: impl FnMut(Scrap))
 /// export (`explode_splash`).
 pub const SPLASH_FRAMES: &str = "materials/particle/water_splash/water_burst_seq0_{}.png";
 
+/// C_INIT_InitFloat with a uniform angle starting at zero and m_bHasRandomSignFlip.
+fn signed_roll(max_degrees: f32, magnitude: f32, flip: f32) -> f32 {
+    let angle = (max_degrees * magnitude).to_radians();
+    if flip < 0.5 { -angle } else { angle }
+}
+
 /// ratking_standard_bearer_explode_splash.vpcf (a child of the banner's explosion): 32
 /// particles at once in a flat disc of radius up to 0.1 times control point 1's x (`size`),
 /// thrown out at 200..500 and up at 400..800, plus velocity noise (-20 -20 15)..(20 20 30);
 /// Verlet with drag 0.1 and gravity -1100; living 0.75..1 s (biased, -0.505); radius 10..45
 /// (biased, -0.76) grown to 1.5 times by its life (C_OP_InterpolateRadius, bias 0.7); alpha
-/// 0.75..1 times a curve over its life; rolled 0..360 degrees; colour random [244 243 243]..
+/// 0.75..1 times a curve over its life; rolled +/-360 degrees; colour random [244 243 243]..
 /// [216 195 156]. C_OP_RenderSprites (shape 15): water_burst through its stepped lookup,
 /// self-illum 1, diffuse 0, add self 0.5 (a gain of 1.5), alpha blended, depth feathered to
 /// 30, faded by size 0.1 -> 0.4.
@@ -1109,7 +1115,7 @@ fn explode_splash(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<Sp
             size: radius,
             colour: [c[0], c[1], c[2], 15.0 + 0.9 * alpha],
             axis: [
-                h(12) * std::f32::consts::TAU,
+                signed_roll(360.0, h(12), h(13)),
                 0.0,
                 0.0,
                 (x * 36.0 * 0.85).min(35.0).floor(),
@@ -1314,13 +1320,13 @@ fn explode_water_column(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
 /// C_INIT_CreateFromParentParticles' default) offset (-50 -50 50)..(50 50 75), with velocity
 /// noise (-100 -100 20)..(100 100 100); Verlet with drag 0.08 and gravity -800; living
 /// 0.6..1.5 s (biased, -0.445); radius 10..25 (biased, -0.62) times a curve over its life
-/// (0 -> 3); alpha 0.95..1 (biased, -0.455) times one over its life; rolled 0..180 degrees;
+/// (0 -> 3); alpha 0.95..1 (biased, -0.455) times one over its life; rolled +/-180 degrees;
 /// colour a gradient over its life ([242 238 222] at 0.17, [152 141 109] at 0.40, [128 115
 /// 79]). C_OP_RenderSprites (shape 16): water_splash_shear fitted to its life 1.5 times
 /// (ANIMATION_TYPE_FIT_LIFETIME), self-illum 1, diffuse 0, add self 1 (a gain of 2), alpha
 /// blended, faded by size 0.1 -> 0.3.
-/// shortcut: no velocity from the parent (m_flVelocityScale's
-/// default not traced); the yaw flip left out.
+/// The parent initializer defaults to velocity scale 0 and index increment 1
+/// (particles.dll, sub_1801A1AC0 and its constructor). Shortcut: yaw flip left out.
 fn explode_spray(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
     const RADIUS: &[Key] = &[
         [0.0, 0.0, 8.97897, 8.97897],
@@ -1396,7 +1402,7 @@ fn explode_spray(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
             size: radius,
             colour: [c[0] * 2.0, c[1] * 2.0, c[2] * 2.0, 16.0 + 0.9 * alpha],
             axis: [
-                h(10) * std::f32::consts::PI,
+                signed_roll(180.0, h(10), h(11)),
                 0.0,
                 0.0,
                 ((x * 1.5).fract() * 16.0).floor(),
@@ -1409,7 +1415,7 @@ fn explode_spray(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
 /// for 0.2 s at C_OP_ContinuousEmitter's default rate (100 a second, at most 32 alive) on a
 /// sphere of radius 20 about control point 0 flattened (distance bias [1 1 0.1], z made
 /// positive), thrown out along it at 800..1000 plus up 50..300; Verlet with drag 0.07 and
-/// gravity -980; living 0.2..0.4 s; radius 40..55; rolled at random; white, alpha 1.
+/// gravity -980; living 0.2..0.4 s; radius 40..55; rolled +/-60 degrees; white, alpha 1.
 /// C_OP_RenderSprites (shape 16 + 100 on the frame): water_splash_shear fitted to its life,
 /// through the splash's grey lookup, lit (diffuse 1, self-illum 0.5), overbright 1.5, add self
 /// 0.5 (a gain of 1.5), alpha blended, faded by size 0.1 -> 0.3.
@@ -1445,7 +1451,7 @@ fn explode_froth(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
             pos: [p0[0] + p[0], p0[1] + p[1], p0[2] + p[2]],
             size: 40.0 + 15.0 * h(6),
             colour: [2.25, 2.25, 2.25, 16.0 + 0.9],
-            axis: [h(7) * std::f32::consts::TAU, 0.0, 0.0, 100.0 + (x * 16.0).min(15.0).floor()],
+            axis: [signed_roll(60.0, h(7), h(8)), 0.0, 0.0, 100.0 + (x * 16.0).min(15.0).floor()],
         });
     }
 }
