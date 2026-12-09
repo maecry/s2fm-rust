@@ -657,7 +657,8 @@ fn explode_streaks(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<S
             -20.0 - 30.0 * h(6),
         ];
         let v = 60.0 + 60.0 * h(7);
-        let up = 50.0 + 50.0 * h(8) + 20.0 + 20.0 * h(9);
+        let noise = velocity_noise([0, 1, 2].map(|i| p0[i] + p[i]), 2.0, 0.0);
+        let up = 50.0 + 50.0 * h(8) + 20.0 + 20.0 * noise[2];
         let mut m = [dir[0] * v * dt, dir[1] * v * dt, up * dt];
         let (mut left, mut last) = (age, dt);
         while left > 0.0 {
@@ -1059,7 +1060,7 @@ pub const SPLASH_FRAMES: &str = "materials/particle/water_splash/water_burst_seq
 /// self-illum 1, diffuse 0, add self 0.5 (a gain of 1.5), alpha blended, depth feathered to
 /// 30, faded by size 0.1 -> 0.4.
 /// shortcut: its animation (rate 0.85, the type's default and the sheet's frame time not
-/// traced) taken as 0.85 of the sequence over its life; the velocity noise as uniform; the
+/// traced) taken as 0.85 of the sequence over its life; the
 /// sphere's direction flattened to the disc.
 fn explode_splash(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<Sprite>) {
     const ALPHA: &[Key] = &[
@@ -1083,10 +1084,11 @@ fn explode_splash(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<Sp
         let r = 0.1 * size * h(3);
         let mut p = [r * dir[0], r * dir[1], 0.0];
         let v = 200.0 + 300.0 * h(4);
+        let noise = velocity_noise([0, 1, 2].map(|i| p0[i] + p[i]), 1.0, 0.0);
         let vel = [
-            dir[0] * v - 20.0 + 40.0 * h(5),
-            dir[1] * v - 20.0 + 40.0 * h(6),
-            400.0 + 400.0 * h(7) + 15.0 + 15.0 * h(8),
+            dir[0] * v - 20.0 + 40.0 * noise[0],
+            dir[1] * v - 20.0 + 40.0 * noise[1],
+            400.0 + 400.0 * h(7) + 15.0 + 15.0 * noise[2],
         ];
         let mut m = vel.map(|c| c * dt);
         let mut left = age;
@@ -1154,9 +1156,45 @@ fn water_main(age: f32) -> Vec<(f32, [f32; 3])> {
         .collect()
 }
 
+/// Scalar lane of particles.dll's PF_NOISE_TYPE_PERLIN (sub_18036E850).
+/// Interpolate the eight lattice values and return the normalized [0, 1] sample.
+fn particle_noise(point: [f32; 3]) -> f32 {
+    let lattice = point.map(|v| v.floor() as i32 as u32);
+    let fraction = point.map(|v| v - v.floor());
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let value = |dx: u32, dy: u32, dz: u32| {
+        let x = lattice[0].wrapping_add(dx);
+        let y = lattice[1].wrapping_add(dy);
+        let z = lattice[2].wrapping_add(dz);
+        let key = x.wrapping_add(y << 10).wrapping_add(z << 20);
+        const POSITIVE: u32 = 0x7fff_ffff;
+        let a = key.wrapping_mul(0x4c9e_2d51) & POSITIVE;
+        let b = a.rotate_left(15).wrapping_mul(0x1b87_3593) & POSITIVE;
+        let c = b.rotate_left(13).wrapping_mul(5).wrapping_add(0xe654_6b64);
+        let fold = |v: u32| v ^ ((v as i32 >> 16) as u32);
+        let hash = (fold(c) & POSITIVE).wrapping_mul(0x04b2_ae35);
+        (fold(hash) & 0xffff) as f32 * (1.0 / 65535.0)
+    };
+    let row = |y, z| lerp(value(0, y, z), value(1, y, z), fraction[0]);
+    let plane = |z| lerp(row(0, z), row(1, z), fraction[1]);
+    lerp(plane(0), plane(1), fraction[2])
+}
+
+/// C_INIT_InitialVelocityNoise samples three translated copies of the lattice
+/// at the particle's world position. These effects use the default time scale of one.
+fn velocity_noise(world: [f32; 3], scale: f32, born: f32) -> [f32; 3] {
+    const OFFSETS: [[f32; 3]; 3] = [
+        [0.; 3],
+        [100_000.5, 300_000.25, 9_000_001.0],
+        [110_000.25, 310_000.75, 9_100_000.0],
+    ];
+    let point = world.map(|v| v * scale + born);
+    OFFSETS.map(|offset| particle_noise(std::array::from_fn(|i| point[i] + offset[i])))
+}
+
 /// ratking_standard_bearer_explode_water_main.vpcf's own two C_OP_RenderRopes through its
 /// particles (`water_main`, its rising column; unlit: self-illum 1, diffuse 0; alpha blended).
-/// Radius noise 5..15 (taken as 10) times its control point 5 curve (1 while it rises); alpha a
+/// Radius noise 5..15 times its control point 5 curve (1 while it rises); alpha a
 /// curve over particle number (0 at 0.26, 1 by 4) times one over its life (0, 1 by 0.12, 1
 /// until 0.76, 0). Rope 1, radius scale 2: noise_ethereal_tile (U scale 3) through its colour
 /// lookup ([88 76 58] at 0.39, [144 132 96] over 0.60..0.89, [230 224 201] at 0.98), its alpha
@@ -1169,7 +1207,7 @@ fn water_main(age: f32) -> Vec<(f32, [f32; 3])> {
 /// shortcut: the noise as its means over the texture by reference (sRGB-decoded as the
 /// explosion's beam reads it; read as linear, which its vtex flags suggest, scored worse):
 /// rope 1 premultiplied colour (0.150 0.118 0.064) times its alpha, rope 2 grey and alpha from
-/// tables; the radius noise as its middle.
+/// tables.
 fn explode_water_column(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
     const NUMBER: &[Key] = &[[0.25678, 0.0, 0.0, 0.0], [4.0, 1.0, 0.26715, 0.26715]];
     const LIFE: &[Key] = &[
@@ -1195,7 +1233,16 @@ fn explode_water_column(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
             let n = (born * 60.0).round();
             let x = (age - born) / 0.3;
             let a = curve(NUMBER, n).clamp(0.0, 1.0) * curve(LIFE, x).clamp(0.0, 1.0);
-            let r = 10.0 * curve(WIDTH, curve(CP5, born).clamp(0.0, 1.0));
+            // Field 17 is (field 18, 0.5, 0.5). Field 18's number curve
+            // runs from (0, 0) to (200, 75), with both slopes equal to 0.375.
+            // Noise inputs use (field + 1) * scale * 0.1 and a time offset.
+            let scale = 0.5 * 0.1;
+            let sample = particle_noise([
+                (n * 0.375 + 1.0) * scale,
+                1.5 * scale,
+                1.5 * scale + born * 200.0 * 0.1,
+            ]);
+            let r = (5.0 + 10.0 * sample) * curve(WIDTH, curve(CP5, born).clamp(0.0, 1.0));
             ([p0[0] + o[0], p0[1] + o[1], p0[2] + o[2]], a, r)
         })
         .collect();
@@ -1272,7 +1319,7 @@ fn explode_water_column(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
 /// 79]). C_OP_RenderSprites (shape 16): water_splash_shear fitted to its life 1.5 times
 /// (ANIMATION_TYPE_FIT_LIFETIME), self-illum 1, diffuse 0, add self 1 (a gain of 2), alpha
 /// blended, faded by size 0.1 -> 0.3.
-/// shortcut: the velocity noise as uniform; no velocity from the parent (m_flVelocityScale's
+/// shortcut: no velocity from the parent (m_flVelocityScale's
 /// default not traced); the yaw flip left out.
 fn explode_spray(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
     const RADIUS: &[Key] = &[
@@ -1317,10 +1364,12 @@ fn explode_spray(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
             base[1] - 50.0 + 100.0 * h(3),
             base[2] + 50.0 + 25.0 * h(4),
         ];
+        // Its noise initializer runs before PositionOffset.
+        let noise = velocity_noise([0, 1, 2].map(|i| p0[i] + base[i]), 3.0, born);
         let vel = [
-            -100.0 + 200.0 * h(5),
-            -100.0 + 200.0 * h(6),
-            20.0 + 80.0 * h(7),
+            -100.0 + 200.0 * noise[0],
+            -100.0 + 200.0 * noise[1],
+            20.0 + 80.0 * noise[2],
         ];
         let mut m = vel.map(|c| c * dt);
         let mut left = a;
@@ -2740,6 +2789,19 @@ impl System {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn particle_noise_matches_the_simd_lanes() {
+        // Samples from the game's noise kernel, remapped from [-1, 1] to [0, 1].
+        for (point, expected) in [
+            ([0., 0., 0.], 0.05923551),
+            ([0.5, 0.25, 0.125], 0.25315315),
+            ([-1.25, 4.75, -2.5], 0.18048561),
+            ([8., 2., -7.], 0.20260930),
+        ] {
+            assert!((particle_noise(point) - expected).abs() < 1e-6);
+        }
+    }
 
     #[test]
     fn curve_hits_keys_and_holds_ends() {
