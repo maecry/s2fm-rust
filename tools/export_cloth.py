@@ -64,8 +64,10 @@ def convert(text, vertex_map):
     outputs = []
     for b in entries("m_NodeBases"):
         i = int(field(b, "nNode"))
-        if i in index and i in reverse:
-            outputs.append({"joint": names[i], "anchor": index[reverse[i]],
+        if i in index and not names[i].startswith("$"):
+            # Some rigs store joint positions directly in the simulated nodes.
+            # Reverse-offset joints follow their specified target node instead.
+            outputs.append({"joint": names[i], "anchor": index[reverse.get(i, i)],
                             "axes": [index[int(field(b, k))] for k in ("nNodeX0", "nNodeX1", "nNodeY0", "nNodeY1")]})
 
     anchors = []
@@ -76,7 +78,19 @@ def convert(text, vertex_map):
                             "relaxation": float(field(b, "flRelaxationFactor"))})
     if not nodes or not rods or not outputs:
         raise ValueError("vertex map lacks an independently solvable rod rig")
-    return dict(nodes=nodes, rods=rods, anchors=anchors, outputs=outputs)
+    data = dict(nodes=nodes, rods=rods, anchors=anchors, outputs=outputs)
+    # Complete, undamped rod rigs can replay their own node history. Partial
+    # maps (such as the cloak) also depend on nodes outside this export.
+    if selected == list(range(len(rest))):
+        integrators = entries("m_NodeIntegrator")
+        if (len(integrators) == len(rest)
+                and all(float(field(b, "flPointDamping")) == 0 for b in integrators)
+                and re.search(r"\bm_nStaticNodes = 0\b", text)):
+            data["motion"] = [
+                [float(field(b, k)) for k in ("flGravity", "flAnimationForceAttraction", "flAnimationVertexAttraction")]
+                for b in integrators
+            ]
+    return data
 
 
 if __name__ == "__main__":

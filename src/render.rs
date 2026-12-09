@@ -5046,6 +5046,9 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
             })
             .collect();
         let sent = (|| -> Result<(), String> {
+            let mut playback: Vec<_> = actors.iter()
+                .map(|_| crate::actors::Playback::default())
+                .collect();
             let mut frames = (0..tm.count).filter(|k| only.as_ref().is_none_or(|o| o.contains(k)));
             loop {
                 let (k, camera) = if let Some(v) = viewport.as_deref_mut() {
@@ -5125,8 +5128,8 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
                 gpu.queue.write_buffer(&gbuf, 0, bytes(&g));
                 if posed > 0 {
                     let mut jm = Vec::with_capacity(joint_count * 16);
-                    for a in &actors {
-                        a.pose(doc, &ch, t, &mut jm);
+                    for (a, state) in actors.iter().zip(&mut playback) {
+                        a.pose_frame(doc, &ch, &tm, k, state, &mut jm);
                     }
                     if let Some(rig) = &rig {
                         for s in 0..rat_slots {

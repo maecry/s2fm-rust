@@ -1,6 +1,6 @@
 //! Pose-space projection of Source 2 cloth rods and animation tethers.
 //! The optional sidecar is extracted from a model's PHYS block by tools/export_cloth.py.
-//! This reconstructs the distance-constrained pose, omitting time integration and collisions.
+//! Complete undamped rod rigs can also replay gravity and animation attraction.
 use serde::Deserialize;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -42,6 +42,8 @@ struct Data {
     rods: Vec<Rod>,
     anchors: Vec<Anchor>,
     outputs: Vec<Output>,
+    #[serde(default)]
+    motion: Vec<Vec3>,
 }
 
 pub(crate) struct Cloth {
@@ -50,6 +52,7 @@ pub(crate) struct Cloth {
     rods: Vec<Rod>,
     anchors: Vec<Anchor>,
     outputs: Vec<(usize, Output, Axes)>,
+    motion: Vec<Vec3>,
 }
 
 fn sub(a: Vec3, b: Vec3) -> Vec3 {
@@ -79,6 +82,12 @@ fn basis(p: &[Vec3], [a, b, c, d]: [usize; 4]) -> Option<Axes> {
     Some([x, cross(z, x), z])
 }
 
+#[derive(Default, Clone)]
+pub(crate) struct MotionState {
+    positions: Vec<Vec3>,
+    velocities: Vec<Vec3>,
+}
+
 impl Cloth {
     pub(crate) fn load(glb: &Path, names: &[String]) -> Result<Option<Self>, String> {
         let path = glb.with_extension("cloth.json");
@@ -91,16 +100,17 @@ impl Cloth {
             serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         let n = d.nodes.len();
         let valid_factor = |x: f64| (0.0..=1.0).contains(&x);
-        if d.rods.iter().any(|r| {
-            r.ends.iter().any(|&i| i >= n)
-                || r.limits[0] < 0.0
-                || r.limits[0] > r.limits[1]
-                || !valid_factor(r.weight)
-                || !valid_factor(r.relaxation)
-        }) || d
-            .anchors
-            .iter()
-            .any(|a| a.node >= n || a.radius < 0.0 || !valid_factor(a.relaxation))
+        if (!d.motion.is_empty() && d.motion.len() != n)
+            || d.rods.iter().any(|r| {
+                r.ends.iter().any(|&i| i >= n)
+                    || r.limits[0] < 0.0
+                    || r.limits[0] > r.limits[1]
+                    || !valid_factor(r.weight)
+                    || !valid_factor(r.relaxation)
+            })
+            || d.anchors
+                .iter()
+                .any(|a| a.node >= n || a.radius < 0.0 || !valid_factor(a.relaxation))
             || d.outputs
                 .iter()
                 .any(|o| o.anchor >= n || o.axes.iter().any(|&i| i >= n))
@@ -133,6 +143,7 @@ impl Cloth {
         Ok(Some(Self {
             rest,
             joints,
+            motion: d.motion,
             rods: d.rods,
             anchors: d.anchors,
             outputs,
@@ -142,6 +153,20 @@ impl Cloth {
     /// Skin matrices use column-major model-space inches. Start every evaluation from
     /// the keyed pose so that a direct frame seek gives the same result as a sequence.
     pub(crate) fn project(&self, palette: &mut [f32]) {
+        self.solve(palette, [0.; 3], 0.0, None);
+    }
+
+    pub(crate) fn animated(&self) -> bool {
+        !self.motion.is_empty()
+    }
+
+    pub(crate) fn solve(
+        &self,
+        palette: &mut [f32],
+        origin: Vec3,
+        dt: f64,
+        mut history: Option<&mut MotionState>,
+    ) {
         let goal: Vec<Vec3> = self
             .rest
             .iter()
@@ -149,12 +174,29 @@ impl Cloth {
             .map(|(p, &j)| {
                 let m = &palette[16 * j..];
                 std::array::from_fn(|i| {
-                    f64::from(m[12 + i])
+                    f64::from(m[12 + i]) - origin[i]
                         + (0..3).map(|k| f64::from(m[4 * k + i]) * p[k]).sum::<f64>()
                 })
             })
             .collect();
         let mut pos = goal.clone();
+        let mut previous = Vec::new();
+        if let Some(state) = history.as_deref_mut() {
+            previous.clone_from(&state.positions);
+            for (i, last) in previous.iter_mut().enumerate() {
+                let [gravity, force, vertex] = self.motion[i];
+                // VPhysics Predict and AddAnimationAttraction. Positions are relative
+                // to the actor origin. Shortcut: use the default vertex-set multipliers.
+                let attraction = (vertex * dt).min(1.);
+                for axis in 0..3 {
+                    let g = if axis == 2 { gravity } else { 0. };
+                    let predicted = last[axis] + dt * (state.velocities[i][axis] - g * dt);
+                    let delta = goal[i][axis] - predicted;
+                    pos[i][axis] = predicted + (attraction + 2. * force * dt) * delta;
+                    last[axis] += (1. - attraction) * attraction * delta;
+                }
+            }
+        }
         // Bound the positional solve for inconsistent animated endpoints.
         for _ in 0..128 {
             for r in &self.rods {
@@ -181,6 +223,17 @@ impl Cloth {
                 }
             }
         }
+        if let Some(state) = history {
+            state.velocities = if previous.is_empty() {
+                vec![[0.; 3]; pos.len()]
+            } else {
+                pos.iter()
+                    .zip(previous)
+                    .map(|(&p, old)| sub(p, old).map(|d| d / dt))
+                    .collect()
+            };
+            state.positions.clone_from(&pos);
+        }
         for (j, o, rest_axes) in &self.outputs {
             let Some(axes) = basis(&pos, o.axes) else {
                 continue;
@@ -192,7 +245,7 @@ impl Cloth {
                 for k in 0..3 {
                     m[4 * k + i] = row[k] as f32;
                 }
-                m[12 + i] = (pos[o.anchor][i] - dot(row, self.rest[o.anchor])) as f32;
+                m[12 + i] = (pos[o.anchor][i] + origin[i] - dot(row, self.rest[o.anchor])) as f32;
             }
         }
     }
@@ -201,6 +254,40 @@ impl Cloth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloth_history_accumulates_gravity_relative_to_a_moving_actor() {
+        let rest = vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+        let axes = [0, 1, 0, 2];
+        let output = Output {
+            joint: "flag".into(),
+            anchor: 0,
+            axes,
+        };
+        let cloth = Cloth {
+            outputs: vec![(0, output, basis(&rest, axes).unwrap())],
+            rest,
+            joints: vec![0; 3],
+            rods: vec![],
+            anchors: vec![],
+            motion: vec![[360., 0., 0.]; 3],
+        };
+        let mut history = MotionState::default();
+        for (tick, expected_z) in [0., -0.1, -0.3].into_iter().enumerate() {
+            let x = tick as f32 * 100.;
+            let mut matrix = [
+                1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., x, 0., 0., 1.,
+            ];
+            cloth.solve(
+                &mut matrix,
+                [f64::from(x), 0., 0.],
+                1. / 60.,
+                Some(&mut history),
+            );
+            assert_eq!(matrix[12], x);
+            assert!((matrix[14] - expected_z).abs() < 1e-6);
+        }
+    }
 
     #[test]
     fn stretched_rod_reconstructs_the_skin_matrix_in_world_space() {
@@ -214,6 +301,7 @@ mod tests {
         let cloth = Cloth {
             rest,
             joints: vec![0, 1, 0],
+            motion: Vec::new(),
             rods: vec![Rod {
                 ends: [0, 1],
                 limits: [1., 1.],

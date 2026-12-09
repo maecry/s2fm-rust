@@ -36,6 +36,10 @@ s2fm render  <session.dmx> <out-dir> --assets <dir> [--check]
     (`-b PHYS`), then run `python tools/export_cloth.py phys.txt cloak_vm ratking.cloth.json`.
     Place the JSON beside `ratking.glb`. When the session enables procedural bones,
     the renderer applies the exported rod lengths and attachment limits to the keyed pose.
+  - For the banner flag, dump the PHYS block of `ratking_ult_diorama.vmdl_c` and run
+    `python tools/export_cloth.py phys.txt banner_vm ratking_ult_diorama.cloth.json`.
+    Place it beside the diorama GLB. The renderer replays the flag from the start of the
+    shot when you export selected frames or seek in the viewport.
 
 ## Editor
 

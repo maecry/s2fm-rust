@@ -22,6 +22,14 @@ pub struct Actor {
     cloth: Option<crate::cloth::Cloth>,
 }
 
+/// Per-actor state for deterministic sampling from the beginning of a shot.
+#[derive(Default)]
+pub(crate) struct Playback {
+    next_tick: usize,
+    history: crate::cloth::MotionState,
+    palette: Vec<f32>,
+}
+
 /// Rest-pose Source inches -> glTF metres: (x, y, z) = (y, z, x) * 0.0254, column-major.
 const TO_GLTF: [f64; 16] = [
     0.0, 0.0, 0.0254, 0.0, //
@@ -219,6 +227,14 @@ impl Actor {
     /// Appends each skin joint's matrix at shot time `t` (column-major f32): rest-pose model
     /// space in Source inches to the world.
     pub fn pose(&self, doc: &Doc, ch: &Channels, t: f64, out: &mut Vec<f32>) {
+        let start = out.len();
+        self.keyed_pose(doc, ch, t, out);
+        if let Some(cloth) = &self.cloth {
+            cloth.project(&mut out[start..]);
+        }
+    }
+
+    fn keyed_pose(&self, doc: &Doc, ch: &Channels, t: f64, out: &mut Vec<f32>) {
         let model = Self::transform(doc, ch, self.tr, t);
         let mut world: Vec<[f64; 16]> = Vec::with_capacity(self.bones.len());
         for &(tr, parent) in &self.bones {
@@ -226,7 +242,6 @@ impl Actor {
             let up = parent.map_or(&model, |p| &world[p]);
             world.push(mat_mul(up, &local));
         }
-        let start = out.len();
         for (bone, bind) in &self.joints {
             let m = match bone {
                 Some(b) => mat_mul(&world[*b], bind),
@@ -234,8 +249,56 @@ impl Actor {
             };
             out.extend(m.map(|x| x as f32));
         }
-        if let Some(cloth) = &self.cloth {
-            cloth.project(&mut out[start..]);
+    }
+
+    pub(crate) fn pose_frame(
+        &self,
+        doc: &Doc,
+        ch: &Channels,
+        tm: &crate::timeline::Timing,
+        frame: usize,
+        playback: &mut Playback,
+        out: &mut Vec<f32>,
+    ) {
+        let elapsed = frame as f64 / tm.fps;
+        let Some(cloth) = self.cloth.as_ref().filter(|c| c.animated()) else {
+            self.pose(doc, ch, tm.start + elapsed, out);
+            return;
+        };
+        // The soft-body simulation's default step is 1/60 second. Keep the last
+        // complete tick so sub-tick display samples never modify the simulation.
+        const HZ: f64 = 60.;
+        let ticks = elapsed * HZ;
+        let tick = (ticks + 1e-9).floor() as usize;
+        if playback.next_tick > tick + 1 {
+            *playback = Playback::default();
+        }
+        while playback.next_tick <= tick {
+            let time = tm.start + playback.next_tick as f64 / HZ;
+            playback.palette.clear();
+            self.keyed_pose(doc, ch, time, &mut playback.palette);
+            cloth.solve(
+                &mut playback.palette,
+                self.origin(doc, ch, time),
+                1. / HZ,
+                Some(&mut playback.history),
+            );
+            playback.next_tick += 1;
+        }
+        let fraction = ticks - tick as f64;
+        if fraction <= 1e-9 {
+            out.extend_from_slice(&playback.palette);
+        } else {
+            let time = tm.start + elapsed;
+            let start = out.len();
+            self.keyed_pose(doc, ch, time, out);
+            let mut partial = playback.history.clone();
+            cloth.solve(
+                &mut out[start..],
+                self.origin(doc, ch, time),
+                fraction / HZ,
+                Some(&mut partial),
+            );
         }
     }
 }
