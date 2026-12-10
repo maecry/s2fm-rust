@@ -2809,7 +2809,10 @@ fn sprite_depth_gap(i: SO) -> f32 {
             a = smoothstep(0.0, 1.0, 1.0 - abs(2.0 * uc - 1.0));
             p = a;
         } else {
-            p = saturate(uc / 0.250646) * saturate((1.0 - uc) / 0.222222) * 0.149;
+            // The authored black-white-black ramp is stored in an sRGB texture.
+            let ramp = saturate(uc / 0.250646) * saturate((1.0 - uc) / 0.222222);
+            let linear = select(pow((ramp + 0.055) / 1.055, 2.4), ramp / 12.92, ramp <= 0.04045);
+            p = linear * 0.149;
         }
         let s = select(1.055 * pow(p, 1.0 / 2.4) - 0.055, 12.92 * p, p <= 0.0031308);
         let gb = rope_lookup(s, i.dark);
