@@ -1229,6 +1229,7 @@ pub fn grenade_ground_emission(age: f32) -> f32 {
 }
 
 pub const SCRAP_MODEL: &str = "deadlock-models/models/props_gameplay/scrap_metal/dmx/mesh/scrap_metal.glb";
+#[derive(Clone, Copy)]
 pub struct Scrap {
     pub pos: [f32; 3],
     pub scale: f32,
@@ -2706,6 +2707,75 @@ impl System {
 
     pub fn has_scrap(&self) -> bool {
         self.file.ends_with(GRENADE) || self.file.ends_with("ratking_scrap_grenade_explode_model.vpcf")
+    }
+
+    /// ratking_ratshield_end_model: CP2.x selects the body group, CP1 launches it
+    /// along its local Z, and CP0 orients the additional noise velocity.
+    pub fn broken_shields(
+        &self,
+        doc: &Doc,
+        ch: &Channels,
+        t: f64,
+        mut emit: impl FnMut(u8, Scrap),
+    ) {
+        for (start, _) in spans(&ch.switches(doc, self.el, "emitting")) {
+            let age = (t - start) as f32;
+            if !(0.0 < age && age < 1.0) {
+                continue;
+            }
+            let Some(origin) = self.point(doc, ch, 1, start) else {
+                continue;
+            };
+            let group = self.point(doc, ch, 2, start).map_or(0, |v| v[0] as i32);
+            if !(0..7).contains(&group) {
+                continue;
+            }
+            let orientation = |cp| {
+                ch.value(doc, self.points[cp], "orientation", start)
+                    .and_then(|v| v.try_into().ok())
+                    .unwrap_or([0.0, 0.0, 0.0, 1.0])
+            };
+            let q = orientation(1);
+            // The model is child slot 2. Its one-particle capacity sets the
+            // initial random counter to three, with local speed Z six draws later.
+            let seed = self.seed.wrapping_add(3 * 129) & 4095;
+            let sample = |index: u32| {
+                // 4096 little-endian floats from Source 2, also published in VRF RandomFloats.List.
+                let table: &[u8; 4096 * 4] = include_bytes!("particle_random.f32le");
+                let i = ((index & 4095) * 4) as usize;
+                f32::from_le_bytes(table[i..i + 4].try_into().unwrap())
+            };
+            let launch =
+                crate::bake::rotate(q, [0.0, 0.0, 100.0 + 100.0 * f64::from(sample(seed + 9))]);
+            let nz = velocity_noise(origin.map(|v| v as f32), 4.0, 0.0)[2];
+            let noise =
+                crate::bake::rotate(orientation(0), [0.0, 0.0, f64::from(200.0 + 200.0 * nz)]);
+            let velocity = [0, 1, 2].map(|i| (launch[i] + noise[i]) as f32);
+            let Some((pos, _)) =
+                thrown(origin.map(|v| v as f32), velocity, age, 0.95, -1000.0, None)
+            else {
+                continue;
+            };
+            let [x, y, z, w] = q;
+            let roll = (2.0 * (w * x + y * z)).atan2(1.0 - 2.0 * (x * x + y * y)) as f32;
+            let pitch = (2.0 * (w * y - z * x)).clamp(-1.0, 1.0).asin() as f32;
+            let yaw = (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z)) as f32;
+            // The normal is +Z and OrientZ maps model X to +Y. Local rotation is 90 degrees of roll.
+            let yaw_rate = 1.0 + 7.0 * sample(seed * 2 + 34);
+            let roll_rate = -2.0 + 4.0 * sample(seed * 2 + 51);
+            emit(
+                group as u8,
+                Scrap {
+                    pos,
+                    scale: 1.0,
+                    angles: [
+                        90.0 + (roll + roll_rate * age).to_degrees(),
+                        90.0 + (yaw + yaw_rate * age).to_degrees(),
+                        pitch.to_degrees(),
+                    ],
+                },
+            );
+        }
     }
 
     pub fn scrap_models(&self, doc: &Doc, ch: &Channels, t: f64, out: &mut Vec<Scrap>) {

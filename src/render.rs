@@ -3336,31 +3336,63 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
         }
     }
     let scrap_systems: Vec<_> = systems.iter().filter(|s| s.has_scrap()).collect();
-    let scrap_mesh = if scrap_systems.is_empty() { None } else {
-        load_scrap(assets, &mut mats).map_err(|e| notes.push(format!("scrap using sprite fallback: {e}"))).ok()
-    };
-    let mut scrap_frames = Vec::new();
-    let mut scrap_slots = 0;
-    if let Some(base) = scrap_mesh {
-        for k in 0..tm.count {
-            let mut pieces = Vec::new();
-            let t = tm.start + k as f64 / tm.fps;
-            for sys in &scrap_systems { sys.scrap_models(doc, &ch, t, &mut pieces); }
-            scrap_slots = scrap_slots.max(pieces.len());
-            scrap_frames.push(pieces);
+    let shield_systems: Vec<_> = systems.iter().filter(|s| s.kind == crate::effects::Kind::ShieldEnd).collect();
+    let mut rigid_groups = Vec::new();
+    let mut scrap_cards = true;
+    if !scrap_systems.is_empty() {
+        match load_scrap(assets, &mut mats) {
+            Ok(mesh) => {
+                let frames = (0..tm.count).map(|k| {
+                    let t = tm.start + k as f64 / tm.fps;
+                    let mut pieces = Vec::new();
+                    for sys in &scrap_systems { sys.scrap_models(doc, &ch, t, &mut pieces); }
+                    pieces
+                }).collect::<Vec<_>>();
+                scrap_cards = false;
+                rigid_groups.push((mesh, frames));
+            }
+            Err(e) => notes.push(format!("scrap using sprite fallback: {e}")),
         }
-        for slot in 0..scrap_slots {
+    }
+    if !shield_systems.is_empty() {
+        let mut by_group = std::collections::BTreeMap::new();
+        for k in 0..tm.count {
+            let t = tm.start + k as f64 / tm.fps;
+            for sys in &shield_systems {
+                sys.broken_shields(doc, &ch, t, |group, piece| {
+                    by_group.entry(group).or_insert_with(|| vec![Vec::new(); tm.count])[k].push(piece);
+                });
+            }
+        }
+        let path = assets.join("deadlock-models/models/heroes_wip/ratking/ratking_armor.glb");
+        for (group, frames) in by_group {
+            let letter = char::from(b'a' + group);
+            let node = format!("ratking_armor.rattyguard_{letter}_model");
+            match load_file(&path, &mut mats, &|name, _, _| (name == node).then_some(MAX_TEX as f32)) {
+                Ok(mesh) if !mesh.draws.is_empty() => rigid_groups.push((mesh, frames)),
+                Ok(_) => notes.push(format!("shield body group missing: {node}")),
+                Err(e) => notes.push(format!("shield body group {node}: {e}")),
+            }
+        }
+    }
+    // Each slot has one mesh and one rigid joint. The same slot index supplies
+    // its frame pose and probe position, even when different groups overlap.
+    let mut rigid_slots = Vec::new();
+    for (base, frames) in rigid_groups {
+        let count = frames.iter().map(Vec::len).max().unwrap_or(0);
+        for slot in 0..count {
             let mut m = base.clone();
             m.skin.clear();
             for v in m.verts.chunks_mut(STRIDE) {
-                v[16..19].copy_from_slice(&[-1.0, -1.0, (actors.len() + rat_slots + slot) as f32]);
+                v[16..19].copy_from_slice(&[-1.0, -1.0, (actors.len() + rat_slots + rigid_slots.len()) as f32]);
                 m.skin.extend([joint_count as f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
             }
             joint_count += 1;
             meshes.push(m);
+            rigid_slots.push(frames.iter().map(|pieces| pieces.get(slot).copied()).collect::<Vec<_>>());
         }
     }
-    let posed = actors.len() + rat_slots + scrap_slots;
+    let posed = actors.len() + rat_slots + rigid_slots.len();
     let rats: Vec<Vec<crate::effects::Rat>> = (0..tm.count)
         .map(|k| {
             let t = tm.start + k as f64 / tm.fps;
@@ -3417,7 +3449,7 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
         .flat_map(|k| {
             let t = tm.start + k as f64 / tm.fps;
             let rats = &rats[k];
-            let scraps = scrap_frames.get(k);
+
             actors
                 .iter()
                 .map(move |a| {
@@ -3429,8 +3461,8 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
                         [r.pos[0] as f64, r.pos[1] as f64, r.pos[2] as f64 + 5.0]
                     })
                 }))
-                .chain((0..scrap_slots).map(move |s| {
-                    scraps.and_then(|v| v.get(s)).map_or([0.0; 3], |p| p.pos.map(f64::from))
+                .chain(rigid_slots.iter().map(move |frames| {
+                    frames[k].as_ref().map_or([0.0; 3], |p| p.pos.map(f64::from))
                 }))
         })
         .collect();
@@ -5290,8 +5322,8 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
                             rig.pose(rats[k].get(s), &mut jm);
                         }
                     }
-                    for slot in 0..scrap_slots {
-                        crate::actors::pose_scrap(scrap_frames[k].get(slot), &mut jm);
+                    for frames in &rigid_slots {
+                        crate::actors::pose_scrap(frames[k].as_ref(), &mut jm);
                     }
                     gpu.queue.write_buffer(&joints_buf, 0, bytes(&jm));
                     let n = posed;
@@ -5305,7 +5337,7 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
                 }
                 let mut sprites = Vec::new();
                 for sys in &systems {
-                    sys.draw_sprites(doc, &ch, t, &mut sprites, scrap_slots == 0);
+                    sys.draw_sprites(doc, &ch, t, &mut sprites, scrap_cards);
                 }
                 // The nibble icons over every dark disc, as the plates show them.
                 sprites.sort_by_key(|s| (s.colour[3] > 8.95 && s.colour[3] < 9.95) as u8);
