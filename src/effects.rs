@@ -34,6 +34,8 @@ pub enum Kind {
     Nibble,
     /// The activation rays emitted around Rat King's shield attachment.
     ShieldStart,
+    /// The glow and spiral released when the shield breaks.
+    ShieldEnd,
     /// The banner's cast (ratking_standard_bearer_cast.vpcf): its spiral (`cast_spiral`).
     Cast,
 }
@@ -47,6 +49,8 @@ pub fn kind(file: &str) -> Option<Kind> {
     }
     Some(if name == "ratking_ratswarm_debuff.vpcf" {
         Kind::Swarm
+    } else if name == "ratking_ratshield_end.vpcf" {
+        Kind::ShieldEnd
     } else if name == "ratking_ratshield_start.vpcf" {
         Kind::ShieldStart
     } else if name == "ratking_standard_bearer_cast.vpcf" {
@@ -94,6 +98,7 @@ fn colour(file: &str) -> [f32; 3] {
 /// Seconds each look stays after its emission starts (a tracer: after it lands).
 fn lifetime(k: Kind) -> f64 {
     match k {
+        Kind::ShieldEnd => 0.3,
         Kind::Tracer => 0.05,
         Kind::Muzzle => 0.07,
         Kind::Burst => 0.5,
@@ -855,6 +860,94 @@ fn trail(pos: [f32; 3], vel: [f32; 3], len: f32, shift: f32, r: f32, c: [f32; 3]
         colour: [c[0], c[1], c[2], shape],
         axis: [d[0], d[1], d[2], extent],
     });
+}
+
+/// The two parent particles of ratking_ratshield_end.vpcf. Each sprite renderer
+/// draws both particles at CP1, with the same spin and age-dependent distortion.
+fn shield_break(pos: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
+    const RADIUS: &[Key] = &[
+        [0.0, 0.0, 3.467784, 3.467784],
+        [0.128151, 0.4444, 2.104975, 2.104975],
+        [0.445269, 0.93728, 0.637266, 0.637266],
+        [1.0, 1.0, 0.113064, 0.113064],
+    ];
+    const ALPHA: &[Key] = &[
+        [0.0, 1.0, 0.0, 0.0],
+        [0.564163, 1.0, -1.029066, -1.029066],
+        [0.77546, 0.202, -2.124439, -2.124439],
+        [1.0, 0.0, 0.060442, 0.060442],
+    ];
+    const DISTORTION: &[Key] = &[
+        [0.0, 0.0, 0.0, 0.0],
+        [0.629665, 0.38784, 1.911999, 1.911999],
+        [1.0, 1.0, 1.652991, 1.652991],
+    ];
+    let x = age / lifetime(Kind::ShieldEnd) as f32;
+    if x >= 1.0 {
+        return;
+    }
+    let fade = ((x - 0.35) / 0.65).clamp(0.0, 1.0);
+    let lin = |c: f32| crate::vmat::srgb_to_linear(c / 255.0);
+    let tint = [[255.0, 182.0], [146.0, 90.0], [62.0, 37.0]]
+        .map(|[a, b]| (lin(a) + (lin(b) - lin(a)) * fade) * curve(ALPHA, x));
+    for n in 0..2u32 {
+        // shortcut: deterministic particle samples stand in for the collection random stream.
+        let h = |k: u32| hash(seed ^ n.wrapping_mul(0x9e37_79b9) ^ k.wrapping_mul(0xc2b2_ae35));
+        let size = (20.0 + 5.0 * h(1)) * curve(RADIUS, x);
+        let roll = (360.0 * h(2) + age * (90.0 + 90.0 * h(3))).to_radians();
+        let gain = [255.0, 212.0, 133.0].map(lin);
+        for (shape, scale, rgb) in [
+            (21.0, 0.3, tint),
+            (22.0, 1.0, [0, 1, 2].map(|k| tint[k] * gain[k])),
+        ] {
+            out.push(Sprite {
+                pos,
+                size: size * scale,
+                colour: [rgb[0], rgb[1], rgb[2], shape],
+                axis: [roll, h(4), curve(DISTORTION, x), h(5)],
+            });
+        }
+    }
+}
+
+/// ratking_ratshield_end_core.vpcf emits one particle at the same attachment with
+/// two renderers: an additive muzzle flash, then an alpha-blended glow.
+fn shield_break_core(pos: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
+    const RADIUS: &[Key] = &[
+        [0.0, 0.25, 3.165093, 3.165093],
+        [0.159553, 0.755, 2.36375, 2.36375],
+        [0.397377, 1.1893, 1.335037, 1.335037],
+        [0.689126, 1.462, 0.515579, 0.515579],
+        [1.0, 1.5, 0.122236, 0.122236],
+    ];
+    const ALPHA: &[Key] = &[
+        [0.0, 1.0, 0.0, 0.0],
+        [0.102114, 1.0, 0.0, 0.0],
+        [0.323051, 1.0, -0.517767, -0.517767],
+        [0.675809, 0.70296, -1.477217, -1.477217],
+        [1.0, 0.0, -2.16835, -2.16835],
+    ];
+    // The second child occupies slot 1. The random ranges are authored in its initializers.
+    let child = seed.wrapping_add(2 * 129);
+    let x = age / (0.15 + 0.05 * hash(child));
+    if x >= 1.0 {
+        return;
+    }
+    let size = (5.0 + 3.0 * hash(child.wrapping_add(1))) * curve(RADIUS, x);
+    let roll = std::f32::consts::TAU * hash(child.wrapping_add(2));
+    let alpha = curve(ALPHA, x).clamp(0.0, 1.0);
+    for (shape, scale, gain, tint) in [
+        (23.0, 1.0, 10.0 * 3.0, [250.0, 145.0, 47.0]),
+        (24.0, 0.4, 8.0 * 4.0, [255.0, 217.0, 129.0]),
+    ] {
+        let rgb = tint.map(|v| crate::vmat::srgb_to_linear(v / 255.0) * gain);
+        out.push(Sprite {
+            pos,
+            size: size * scale,
+            colour: [rgb[0], rgb[1], rgb[2], shape],
+            axis: [roll, 0.0, alpha, 0.0],
+        });
+    }
 }
 
 /// ratking_ratshield_start_rays.vpcf emits eight stationary trails locked to CP2.
@@ -2583,6 +2676,12 @@ impl System {
             };
             let f = |v: [f64; 3]| v.map(|x| x as f32);
             match self.kind {
+                Kind::ShieldEnd => {
+                    if let Some(cp) = self.point(doc, ch, 1, t) {
+                        shield_break(f(cp), age as f32, self.seed, out);
+                        shield_break_core(f(cp), age as f32, self.seed, out);
+                    }
+                }
                 Kind::ShieldStart => {
                     if stop.is_some_and(|s| t > s) { continue; }
                     if let Some(cp) = self.point(doc, ch, 1, t) {

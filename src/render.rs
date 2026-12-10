@@ -1703,6 +1703,12 @@ fn effect_light_sums(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, ro
 @group(0) @binding(43) var aura_ramps: texture_2d<f32>;
 @group(0) @binding(44) var aura_beam_t: texture_2d<f32>;
 @group(0) @binding(45) var shield_cone_t: texture_2d<f32>;
+@group(0) @binding(46) var shield_glow_t: texture_2d<f32>;
+@group(0) @binding(47) var shield_spiral_t: texture_2d<f32>;
+@group(0) @binding(48) var shield_bubbles_t: texture_2d<f32>;
+@group(0) @binding(49) var shield_flow_t: texture_2d<f32>;
+@group(0) @binding(50) var shield_muzzle_t: texture_2d<f32>;
+@group(0) @binding(51) var shield_core_t: texture_2d<f32>;
 struct Decaled { albedo: vec3<f32>, rough: f32, n: vec3<f32>, emission: f32 }
 fn ground_decals(p: vec3<f32>, n0: vec3<f32>, albedo0: vec3<f32>, rough0: f32) -> Decaled {
     var albedo = albedo0;
@@ -2453,6 +2459,7 @@ struct SO {
     @location(2) dark: f32,
     @location(3) w: vec3<f32>,
     @location(4) @interpolate(flat) feather_distance: f32,
+    @location(5) @interpolate(flat) noise_offset: vec2<f32>,
 };
 @vertex fn vs_sprite(@builtin(vertex_index) vi: u32, @location(0) p: vec3<f32>,
                      @location(1) size: f32, @location(2) c: vec4<f32>,
@@ -2463,13 +2470,14 @@ struct SO {
     let e = normalize(g.eye.xyz - p);
     var w: vec3<f32>;
     var fade = 1.0;
-    if (c.a < 0.5 || (c.a > 3.5 && c.a < 4.5) || (c.a > 7.95 && c.a < 11.95)
+    let shield_break = c.a >= 21.0 && c.a <= 24.0;
+    if (shield_break || c.a < 0.5 || (c.a > 3.5 && c.a < 4.5) || (c.a > 7.95 && c.a < 11.95)
         || (c.a > 14.95 && c.a < 16.95)) {
         var r = cross(e, vec3<f32>(0.0, 0.0, 1.0));
         if (length(r) < 1e-4) { r = vec3<f32>(1.0, 0.0, 0.0); }
         r = normalize(r);
         // The nibble icon rolls by axis.x.
-        let ro = select(0.0, axis.x, (c.a > 8.95 && c.a < 9.95) || (c.a > 14.95 && c.a < 16.95));
+        let ro = select(0.0, axis.x, shield_break || (c.a > 8.95 && c.a < 9.95) || (c.a > 14.95 && c.a < 16.95));
         let qr = vec2<f32>(q.x * cos(ro) - q.y * sin(ro), q.x * sin(ro) + q.y * cos(ro));
         w = p + (r * qr.x + cross(r, e) * qr.y) * size;
         if (c.a > 7.95 && c.a < 8.95 && axis.y > 0.0) {
@@ -2525,13 +2533,15 @@ struct SO {
     }
     var o: SO;
     o.pos = vec4<f32>(w, 1.0) * g.clip;
-    if (c.a > 8.95 && c.a < 10.95) {
-        // The nibble mark's m_flDepthBias 50: its depth taken 50 nearer the eye, its size kept.
-        // shortcut: spritecard's own bias formula not traced.
-        let b = vec4<f32>(w + e * 50.0, 1.0) * g.clip;
+    if (shield_break || (c.a > 8.95 && c.a < 10.95)) {
+        // Keep the card's screen footprint and take depth from a point nearer the camera.
+        let bias = select(50.0, 45.0, c.a >= 23.0);
+        let toward_camera = select(e, -normalize(g.clip[3].xyz), shield_break);
+        let b = vec4<f32>(w + toward_camera * bias, 1.0) * g.clip;
         o.pos.z = b.z / b.w * o.pos.w;
     }
     o.q = q;
+    o.noise_offset = axis.yw;
     // A smoke puff's alpha is packed in c.a (8 + 0.9 alpha).
     let base = floor(c.a + 0.05);
     o.c = vec4<f32>(c.rgb * fade, select(c.a, base + (c.a - base) * fade,
@@ -2549,6 +2559,40 @@ fn sprite_depth_gap(i: SO) -> f32 {
 }
 
 @fragment fn fs_sprite(i: SO) -> @location(0) vec4<f32> {
+    if (i.c.a > 22.5) {
+        let uv = vec2<f32>(i.q.x, -i.q.y) * 0.5 + 0.5;
+        var texel: vec4<f32>;
+        if (i.c.a < 23.5) {
+            texel = textureSampleLevel(shield_muzzle_t, sky_s, uv, 0.0);
+        } else {
+            texel = textureSampleLevel(shield_core_t, sky_s, uv, 0.0);
+        }
+        let opacity = i.feather_distance * texel.a;
+        return vec4<f32>(i.c.rgb * texel.rgb * opacity, select(0.0, opacity, i.c.a > 23.5));
+    }
+    if (i.c.a > 20.95) {
+        let uv = vec2<f32>(i.q.x, -i.q.y) * 0.5 + 0.5;
+        let glow = i.c.a < 21.5;
+        var noise: vec4<f32>;
+        if (glow) {
+            noise = textureSampleLevel(shield_bubbles_t, sky_s, uv + i.noise_offset, 0.0);
+        } else {
+            noise = textureSampleLevel(shield_flow_t, sky_s, uv + i.noise_offset, 0.0);
+        }
+        let rg = select(1.055 * pow(noise.rg, vec2<f32>(1.0 / 2.4)) - 0.055,
+                        12.92 * noise.rg, noise.rg <= vec2<f32>(0.0031308));
+        // Both distortion layers multiply the first sample by a displaced sample of the same texture.
+        let displaced = uv - (rg - 0.5) * noise.a * i.feather_distance;
+        var texel: vec4<f32>;
+        if (glow) {
+            texel = textureSampleLevel(shield_glow_t, sky_s, uv, 0.0)
+                  * textureSampleLevel(shield_glow_t, sky_s, displaced, 0.0);
+        } else {
+            texel = textureSampleLevel(shield_spiral_t, sky_s, uv, 0.0)
+                  * textureSampleLevel(shield_spiral_t, sky_s, displaced, 0.0);
+        }
+        return vec4<f32>(i.c.rgb * texel.rgb * texel.a, 0.0);
+    }
     if (i.c.a > 19.95) {
         // The banner cast's wave (effects::cast_wave): beam_flame_shape's luma (sRGB) and
         // alpha, U across, V field 18 (this step's start in i.dark's fraction times 100, 20 / 49
@@ -3503,6 +3547,12 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
             tex_entry(43, true),
             tex_entry(44, true),
             tex_entry(45, true),
+            tex_entry(46, true),
+            tex_entry(47, true),
+            tex_entry(48, true),
+            tex_entry(49, true),
+            tex_entry(50, true),
+            tex_entry(51, true),
             wgpu::BindGroupLayoutEntry {
                 binding: 23,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3945,6 +3995,12 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
         tex2d(img.width(), img.height(), wgpu::TextureFormat::Rgba8UnormSrgb, img.as_raw())
     };
     let flare_view = particle_rgba("materials/particle/yellowflare.png");
+    let shield_glow_view = particle_rgba("materials/particle/glows/glow02.png");
+    let shield_spiral_view = particle_rgba("materials/particle/ring/particle_ring_spiral.png");
+    let shield_bubbles_view = particle_rgba("materials/particle/noise/noise_uv_distort_bubbly.png");
+    let shield_flow_view = particle_rgba("materials/particle/noise/noise_flow/noise_flow_warp.png");
+    let shield_muzzle_view = particle_rgba("materials/particle/muzzle/muzzle_burst.png");
+    let shield_core_view = particle_rgba("materials/particle/glows/glow03.png");
     let shield_cone_view = particle_rgba("materials/particles/light_flare/point_spotlight_cone_seq0.png");
     let aura_beam_view = particle_rgba("materials/particle/beam_generic_7.png");
     // The ray profile and both aura colour lookups use generated 64-texel ramps.
@@ -4185,6 +4241,30 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
             wgpu::BindGroupEntry {
                 binding: 40,
                 resource: wgpu::BindingResource::TextureView(&sparks_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 46,
+                resource: wgpu::BindingResource::TextureView(&shield_glow_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 47,
+                resource: wgpu::BindingResource::TextureView(&shield_spiral_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 48,
+                resource: wgpu::BindingResource::TextureView(&shield_bubbles_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 49,
+                resource: wgpu::BindingResource::TextureView(&shield_flow_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 50,
+                resource: wgpu::BindingResource::TextureView(&shield_muzzle_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 51,
+                resource: wgpu::BindingResource::TextureView(&shield_core_view),
             },
             wgpu::BindGroupEntry {
                 binding: 45,
