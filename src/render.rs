@@ -1700,6 +1700,7 @@ fn effect_light_sums(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, ro
 @group(0) @binding(38) var<storage, read> projections: array<vec4<f32>>;
 @group(0) @binding(39) var ground_emission_t: texture_2d<f32>;
 @group(0) @binding(42) var ground_network_t: texture_2d<f32>;
+@group(0) @binding(43) var aura_ray_ramps: texture_2d<f32>;
 struct Decaled { albedo: vec3<f32>, rough: f32, n: vec3<f32>, emission: f32 }
 fn ground_decals(p: vec3<f32>, n0: vec3<f32>, albedo0: vec3<f32>, rough0: f32) -> Decaled {
     var albedo = albedo0;
@@ -2532,14 +2533,9 @@ struct SO {
     o.w = w;
     return o;
 }
-// The banner auras' colour lookup gradients (the beam's, or with `rays` the exploded aura
-// rays'), their stops' grey bytes / 255 interpolated linearly, 0 before the first and 1
-// after the last.
-fn rope_lookup(x: f32, layers: f32) -> f32 {
-    var p = array<f32, 6>(0.043928, 0.056848, 0.322997, 0.343669, 0.633075, 0.658915);
-    if (layers > 1.5) {
-        p = array<f32, 6>(0.043928, 0.186047, 0.322997, 0.527132, 0.731266, 0.878553);
-    }
+// Grey stops in the banner aura beam's colour lookup.
+fn rope_lookup(x: f32) -> f32 {
+    let p = array<f32, 6>(0.043928, 0.056848, 0.322997, 0.343669, 0.633075, 0.658915);
     let v = array<f32, 6>(0.0, 72.0, 91.0, 178.0, 196.0, 255.0);
     if (x <= p[0]) { return 0.0; }
     for (var k = 1; k < 6; k++) {
@@ -2804,19 +2800,19 @@ fn sprite_depth_gap(i: SO) -> f32 {
         let feather = saturate((behind - 20.0) / (fmax - 20.0));
         let uc = clamp(i.q.y * 0.5 / 0.75 + 0.5, 0.0, 1.0);
         var a = 1.0;
-        var p = 1.0;
+        var g: f32;
         if (i.dark < 1.5) {
             a = smoothstep(0.0, 1.0, 1.0 - abs(2.0 * uc - 1.0));
-            p = a;
+            let s = select(1.055 * pow(a, 1.0 / 2.4) - 0.055, 12.92 * a, a <= 0.0031308);
+            let gb = rope_lookup(s);
+            g = select(pow((gb + 0.055) / 1.055, 2.4), gb / 12.92, gb <= 0.04045);
         } else {
-            // The authored black-white-black ramp is stored in an sRGB texture.
-            let ramp = saturate(uc / 0.250646) * saturate((1.0 - uc) / 0.222222);
-            let linear = select(pow((ramp + 0.055) / 1.055, 2.4), ramp / 12.92, ramp <= 0.04045);
-            p = linear * 0.149;
+            let u = clamp(uc, 0.5 / 64.0, 63.5 / 64.0);
+            let p = textureSampleLevel(aura_ray_ramps, sky_s, vec2<f32>(u, 0.25), 0.0).r * 0.149;
+            let s = select(1.055 * pow(p, 1.0 / 2.4) - 0.055, 12.92 * p, p <= 0.0031308);
+            let lookup = clamp(s, 0.5 / 64.0, 63.5 / 64.0);
+            g = textureSampleLevel(aura_ray_ramps, sky_s, vec2<f32>(lookup, 0.75), 0.0).r;
         }
-        let s = select(1.055 * pow(p, 1.0 / 2.4) - 0.055, 12.92 * p, p <= 0.0031308);
-        let gb = rope_lookup(s, i.dark);
-        let g = select(pow((gb + 0.055) / 1.055, 2.4), gb / 12.92, gb <= 0.04045);
         // The auras' noise_gaussian at 0.7 (* 0.405).
         return vec4<f32>(i.c.rgb * g * 0.405 * a * feather, 0.0);
     }
@@ -3494,6 +3490,7 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
             tex_entry(40, true),
             tex_entry(41, true),
             tex_entry(42, true),
+            tex_entry(43, true),
             wgpu::BindGroupLayoutEntry {
                 binding: 23,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3936,6 +3933,25 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
         tex2d(img.width(), img.height(), wgpu::TextureFormat::Rgba8UnormSrgb, img.as_raw())
     };
     let flare_view = particle_rgba("materials/particle/yellowflare.png");
+    // The exploded aura ray material replaces two textures with 64-texel colour ramps.
+    let ray_stops: [&[(f32, u8)]; 2] = [
+        &[(0.0, 0), (0.250646, 255), (0.777778, 255), (1.0, 0)],
+        &[(0.043928, 0), (0.186047, 72), (0.322997, 91), (0.527132, 178), (0.731266, 196), (0.878553, 255)],
+    ];
+    let mut ray_texels = Vec::with_capacity(64 * 2 * 4);
+    for stops in ray_stops {
+        for texel in 0..64 {
+            let x = texel as f32 / 64.0;
+            let value = stops.windows(2).find(|pair| x < pair[1].0).map_or(stops.last().unwrap().1, |pair| {
+                let (x0, y0) = pair[0];
+                let (x1, y1) = pair[1];
+                let t = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                (y0 as f32 + t * (y1 as f32 - y0 as f32)) as u8
+            });
+            ray_texels.extend_from_slice(&[value, value, value, 255]);
+        }
+    }
+    let aura_ray_ramp_view = tex2d(64, 2, wgpu::TextureFormat::Rgba8UnormSrgb, &ray_texels);
     let sparks_view = particle_rgba("materials/particle/sparks/sparks_seq0.png");
     let spark_view = particle_rgba("materials/effects/spark.png");
     let decal_views = crate::effects::DECAL_TEXTURES.map(|f| {
@@ -4154,6 +4170,10 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
             wgpu::BindGroupEntry {
                 binding: 40,
                 resource: wgpu::BindingResource::TextureView(&sparks_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 43,
+                resource: wgpu::BindingResource::TextureView(&aura_ray_ramp_view),
             },
             wgpu::BindGroupEntry {
                 binding: 42,
