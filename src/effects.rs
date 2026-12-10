@@ -518,7 +518,7 @@ fn swarm_dust(p0: [f32; 3], stacks: f32, age: f32, seed: u32, out: &mut Vec<Spri
         let k = h(6);
         let c = [[141.0f32, 81.0], [127.0, 73.0], [110.0, 61.0]].map(|[hi, lo]| {
             let c = hi + (lo - hi) * k;
-            crate::vmat::srgb_to_linear((c + (60.0 - c) * x) / 255.0) * 2.0 * 2.5 * alpha
+            crate::vmat::srgb_to_linear((c + (60.0 - c) * x) / 255.0) * 2.0 * 2.5
         });
         out.push(Sprite {
             pos: [p0[0] + p[0], p0[1] + p[1], p0[2] + p[2]],
@@ -717,7 +717,7 @@ fn explode_streaks(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<S
 /// lookup (mean 0.28), times [225 213 199] and 1 + add self 1.
 /// shortcut: the layer chains taken as their means (the lookups' sRGB-ness as for the swarm
 /// dust); one random for the colour; the UV
-/// distortions, the sequences' own shapes and the depth feathering (25) left out.
+/// distortions and the sequences' own shapes are left out. Both draws feather over 25 inches.
 fn explode_dust(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<Sprite>) {
     const GROW: &[Key] = &[
         [0.004988, 0.82416, 6.48, 6.48],
@@ -766,6 +766,8 @@ fn explode_dust(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<Spri
             ((0.75 + 0.25 * bias(h(5), 0.5 - 0.63 / 2.0)) * curve(ALPHA, x)).clamp(0.0, 1.0);
         let r = (0.15 + 0.1 * bias(h(6), 0.5 - 0.48 / 2.0)) * 0.6 * size * curve(GROW, x);
         let k = h(7);
+        // Shortcut: the impact dust's two texture lookups use mean colours;
+        // a lifetime alpha weight here approximates their changing brightness.
         let tint = [[156.0f32, 194.0], [156.0, 183.0], [156.0, 163.0]]
             .map(|[lo, hi]| lin(lo + (hi - lo) * k) * alpha);
         let pos = [p0[0] + p[0], p0[1] + p[1], p0[2] + p[2]];
@@ -773,7 +775,7 @@ fn explode_dust(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<Spri
             pos,
             size: r,
             colour: [tint[0] * m1, tint[1] * m1, tint[2] * m1, 8.0 + 0.9 * alpha],
-            axis: [0.2, 0.5, 0.0, 1.0],
+            axis: [0.2, 0.5, 25.0, 1.0],
         });
         second.push(Sprite {
             pos,
@@ -784,7 +786,7 @@ fn explode_dust(p0: [f32; 3], size: f32, age: f32, seed: u32, out: &mut Vec<Spri
                 tint[2] * scale2[2] * m2,
                 8.0 + 0.9 * alpha,
             ],
-            axis: [0.2, 0.5, 0.0, 2.0],
+            axis: [0.2, 0.5, 25.0, 2.0],
         });
     }
     // Each renderer draws the whole collection in turn.
@@ -1725,7 +1727,7 @@ fn cast_dust(p0: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
         let radius = (40.0 + 15.0 * bias(h(9), (1.0 - 0.4) / 2.0)) * curve(GROW, x) * 2.0;
         let k = h(10);
         let tint = [[178.0f32, 190.0], [171.0, 176.0], [163.0, 153.0]]
-            .map(|[lo, hi]| lin(lo + (hi - lo) * k) * alpha * m);
+            .map(|[lo, hi]| lin(lo + (hi - lo) * k) * m);
         out.push(Sprite {
             pos: [p0[0] + p[0], p0[1] + p[1], p0[2] + p[2]],
             size: radius,
@@ -2008,9 +2010,9 @@ fn nibble_glow(p0: [f32; 3], age: f32, out: &mut Vec<Sprite>) {
 /// 6 an upright rope strip: half length `axis.w`, half width `size`, fading out as its
 /// width on screen goes from `axis.x` to `axis.y` of the screen's height), 7 + 0.9 alpha an
 /// alpha-blended rope strip along `axis.xyz` (rgb premultiplied): half length `axis.w`, half
-/// width `size`, 8 + 0.9 alpha a lit smoke puff facing the camera (rgb premultiplied, times
+/// width `size`, 8 + 0.9 alpha a lit smoke puff facing the camera (straight rgb, times
 /// the light there; faded by size on screen from axis.x to axis.y when axis.y is set, its
-/// texture at UV scale axis.w, 0 taken as 1), 17 and 18 the explosion aoe's upright added
+/// depth feather distance in axis.z, texture at UV scale axis.w, 0 taken as 1), 17 and 18 the explosion aoe's upright added
 /// rope steps (`explode_aoe`: half the step in axis.xyz, half width `size`), 16 + 0.9 alpha a water spray facing the camera
 /// (`explode_spray`: as 15, water_splash_shear's frames; its frame + 100 the lit froth, `explode_froth`), 15 + 0.9 alpha a water splash facing the camera
 /// (`explode_splash`: rolled by axis.x, its frame axis.w, colour unpremultiplied), 13 + 0.9 alpha and 14 + 0.9 alpha the cast

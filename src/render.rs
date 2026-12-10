@@ -2449,6 +2449,7 @@ struct SO {
     @location(1) c: vec4<f32>,
     @location(2) dark: f32,
     @location(3) w: vec3<f32>,
+    @location(4) @interpolate(flat) feather_distance: f32,
 };
 @vertex fn vs_sprite(@builtin(vertex_index) vi: u32, @location(0) p: vec3<f32>,
                      @location(1) size: f32, @location(2) c: vec4<f32>,
@@ -2527,6 +2528,7 @@ struct SO {
         (c.a > 7.95 && c.a < 8.95) || (c.a > 14.95 && c.a < 16.95)));
     // The puddle's darkness, or (rope strips) whether the beam's texture layers apply.
     o.dark = select(axis.w, axis.z, c.a > 5.5 && c.a < 6.5);
+    o.feather_distance = axis.z;
     o.w = w;
     return o;
 }
@@ -2544,6 +2546,12 @@ fn rope_lookup(x: f32, layers: f32) -> f32 {
         if (x <= p[k]) { return mix(v[k - 1], v[k], (x - p[k - 1]) / (p[k] - p[k - 1])) / 255.0; }
     }
     return 1.0;
+}
+
+fn sprite_depth_gap(i: SO) -> f32 {
+    let zs = g.clip[2].w / max(textureLoad(scene_depth, vec2<i32>(i.pos.xy), 0), 1e-9);
+    let zf = (vec4<f32>(i.w, 1.0) * g.clip).w;
+    return distance(g.eye.xyz, i.w) * (zs / max(zf, 1e-3) - 1.0);
 }
 
 @fragment fn fs_sprite(i: SO) -> @location(0) vec4<f32> {
@@ -2621,10 +2629,7 @@ fn rope_lookup(x: f32, layers: f32) -> f32 {
             }
         }
         let gl = pow(gb / 255.0, 2.2);
-        let zs = g.clip[2].w / max(textureLoad(scene_depth, vec2<i32>(i.pos.xy), 0), 1e-9);
-        let zf = (vec4<f32>(i.w, 1.0) * g.clip).w;
-        let behind = distance(g.eye.xyz, i.w) * (zs / max(zf, 1e-3) - 1.0);
-        let a = la.y * (i.c.a - 15.0) / 0.9 * saturate(behind / 30.0);
+        let a = la.y * (i.c.a - 15.0) / 0.9 * saturate(sprite_depth_gap(i) / 30.0);
         return vec4<f32>(i.c.rgb * gl * a, a);
     }
     if (i.c.a > 12.95) {
@@ -2721,7 +2726,10 @@ fn rope_lookup(x: f32, layers: f32) -> f32 {
         if (r > 1.0) { discard; }
         // Its texture at UV scale i.dark (axis.w, 0 taken as 1) spreads the profile out.
         let sc = select(1.0, i.dark, i.dark > 0.0);
-        let k = (i.c.a - 8.0) / 0.9 * 0.65 * exp(-r * r / (0.24 * sc * sc));
+        var k = (i.c.a - 8.0) / 0.9 * 0.65 * exp(-r * r / (0.24 * sc * sc));
+        if (i.feather_distance > 0.0) {
+            k *= saturate(sprite_depth_gap(i) / i.feather_distance);
+        }
         let nv = normalize(g.eye.xyz - i.w);
         let pr = probe_irr(i.w, nv);
         let light = select(ambient_sh(), pr.rgb, pr.w >= 0.0)
@@ -2773,9 +2781,7 @@ fn rope_lookup(x: f32, layers: f32) -> f32 {
             let b = smoothstep(0.0, 1.0, 1.0 - abs(2.0 * u - 1.0));
             return vec4<f32>(i.c.rgb * b * m * (1.0 - s), 0.0);
         }
-        let zs = g.clip[2].w / max(textureLoad(scene_depth, vec2<i32>(i.pos.xy), 0), 1e-9);
-        let zf = (vec4<f32>(i.w, 1.0) * g.clip).w;
-        let behind = distance(g.eye.xyz, i.w) * (zs / max(zf, 1e-3) - 1.0);
+        let behind = sprite_depth_gap(i);
         if (i.dark > 2.5) {
             // The explosion's beam: noise_ethereal_tile (sRGB-decoded, n) times its gradient
             // across U (black, white over 0.204..0.809, black; unscaled), g, both
