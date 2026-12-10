@@ -32,6 +32,8 @@ pub enum Kind {
     Swarm,
     /// The Rat King's nibble debuff, held while it emits: its mark on the face (`nibble_mark`).
     Nibble,
+    /// The activation rays emitted around Rat King's shield attachment.
+    ShieldStart,
     /// The banner's cast (ratking_standard_bearer_cast.vpcf): its spiral (`cast_spiral`).
     Cast,
 }
@@ -45,6 +47,8 @@ pub fn kind(file: &str) -> Option<Kind> {
     }
     Some(if name == "ratking_ratswarm_debuff.vpcf" {
         Kind::Swarm
+    } else if name == "ratking_ratshield_start.vpcf" {
+        Kind::ShieldStart
     } else if name == "ratking_standard_bearer_cast.vpcf" {
         Kind::Cast
     } else if name == "ratking_nibble_debuff.vpcf" {
@@ -96,7 +100,7 @@ fn lifetime(k: Kind) -> f64 {
         Kind::Impact => 0.2,
         Kind::Ring => 0.35,
         Kind::Scorch => 6.0,
-        Kind::Projectile | Kind::Aura | Kind::Swarm | Kind::Nibble | Kind::Cast => 0.0,
+        Kind::Projectile | Kind::Aura | Kind::Swarm | Kind::Nibble | Kind::ShieldStart | Kind::Cast => 0.0,
     }
 }
 
@@ -851,6 +855,77 @@ fn trail(pos: [f32; 3], vel: [f32; 3], len: f32, shift: f32, r: f32, c: [f32; 3]
         colour: [c[0], c[1], c[2], shape],
         axis: [d[0], d[1], d[2], extent],
     });
+}
+
+/// ratking_ratshield_start_rays.vpcf emits eight stationary trails locked to CP2.
+fn shield_start_rays(
+    pos: [f32; 3],
+    orientation_at: impl Fn(f32) -> [f64; 4],
+    age: f32,
+    seed: u32,
+    out: &mut Vec<Sprite>,
+) {
+    const ALPHA: &[Key] = &[
+        [0.0, 1.0, 0.0, 0.0],
+        [0.561661, 1.0, -0.797618, -0.797618],
+        [0.818136, 0.34744, -2.281337, -2.281337],
+        [1.0, 0.0, 0.0, 0.0],
+    ];
+    const RADIUS: &[Key] = &[
+        [0.0, 1.0, 0.0, 0.0],
+        [0.670722, 1.0, -0.719593, -0.719593],
+        [0.839474, 0.39592, -3.036945, -3.036945],
+        [1.0, 0.0, 0.0, 0.0],
+    ];
+    const ROT_RATE: &[Key] = &[
+        [0.0, 180.0, 0.0, 0.0],
+        [0.13277, 180.0, -180.0, -180.0],
+        [1.0, 0.0, -207.55739, -207.55739],
+    ];
+    if age >= 1.0 {
+        return;
+    }
+    let steps = (age * 30.0).ceil() as u32;
+    let mut rotation = [0.0, 0.0, 0.0, 1.0];
+    for k in 0..steps {
+        let t = k as f32 / 30.0;
+        let dt = (age - t).min(1.0 / 30.0);
+        // CP1 orients the rotation axis. CP2 accumulates increments from identity.
+        let axis = crate::bake::rotate(orientation_at(t + dt), [0.0, 0.0, 1.0]);
+        let half_angle = f64::from(curve(ROT_RATE, t + dt) * dt).to_radians() * 0.5;
+        let (sin, cos) = half_angle.sin_cos();
+        rotation = crate::bake::qmul(rotation, [axis[0] * sin, axis[1] * sin, axis[2] * sin, cos]);
+    }
+    let offset = crate::bake::rotate(rotation, [0.0, 0.0, 10.0]).map(|x| x as f32);
+    for n in 0..8u32 {
+        // shortcut: the collection random stream is approximated by the seeded particle hash.
+        let h = |k: u32| hash(seed ^ n.wrapping_mul(0x9e37_79b9) ^ k.wrapping_mul(0xc2b2_ae35));
+        let life = 0.5 + 0.5 * bias(h(1), (1.0 - 0.675) * 0.5);
+        if age >= life {
+            continue;
+        }
+        let x = age / life;
+        let d = sphere_dir(h(2), h(3), true);
+        let d = crate::bake::rotate(rotation, d.map(f64::from)).map(|x| x as f32);
+        let radius = sphere_radius(h(4), 1.0, 10.0);
+        let head = [0, 1, 2].map(|k| pos[k] + d[k] * radius + offset[k]);
+        let len = ((4000.0 + 1000.0 * h(5)) / 30.0 * (0.5 + 0.5 * h(6)) * (age / 0.1).min(1.0))
+            .min(300.0);
+        let width = (10.0 + 5.0 * bias(h(7), (1.0 - 0.555) * 0.5)) * curve(RADIUS, x);
+        let alpha = (0.8 + 0.2 * h(8)) * curve(ALPHA, x);
+        let fade = ((x - 0.134367) / (0.894057 - 0.134367)).clamp(0.0, 1.0);
+        let rgb = [
+            [255.0, 255.0, 150.0],
+            [193.0, 171.0, 96.0],
+            [127.0, 54.0, 31.0],
+        ]
+        .map(|[a, b, end]| {
+            crate::vmat::srgb_to_linear((a + (b - a) * h(9)) / 255.0)
+                * crate::vmat::srgb_to_linear(1.0 + (end / 255.0 - 1.0) * fade)
+                * alpha
+        });
+        trail(head, d.map(|c| -c), len, 0.0, width.min(len), rgb, 1.3, out);
+    }
 }
 
 /// ratking_scrap_grenade_explode_sparks.vpcf: 32 particles (control point 1's y 1 remapped
@@ -2508,6 +2583,16 @@ impl System {
             };
             let f = |v: [f64; 3]| v.map(|x| x as f32);
             match self.kind {
+                Kind::ShieldStart => {
+                    if stop.is_some_and(|s| t > s) { continue; }
+                    if let Some(cp) = self.point(doc, ch, 1, t) {
+                        let orientation_at = |elapsed: f32| {
+                            ch.value(doc, self.points[1], "orientation", start + f64::from(elapsed))
+                                .and_then(|q| q.try_into().ok()).unwrap_or([0.0, 0.0, 0.0, 1.0])
+                        };
+                        shield_start_rays(f(cp), orientation_at, age as f32, self.seed, out);
+                    }
+                }
                 Kind::Aura => {
                     if stop.is_some_and(|s| t > s) {
                         continue;

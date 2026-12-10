@@ -1702,6 +1702,7 @@ fn effect_light_sums(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, ro
 @group(0) @binding(42) var ground_network_t: texture_2d<f32>;
 @group(0) @binding(43) var aura_ramps: texture_2d<f32>;
 @group(0) @binding(44) var aura_beam_t: texture_2d<f32>;
+@group(0) @binding(45) var shield_cone_t: texture_2d<f32>;
 struct Decaled { albedo: vec3<f32>, rough: f32, n: vec3<f32>, emission: f32 }
 fn ground_decals(p: vec3<f32>, n0: vec3<f32>, albedo0: vec3<f32>, rough0: f32) -> Decaled {
     var albedo = albedo0;
@@ -2506,6 +2507,13 @@ struct SO {
         if (length(side) < 1e-4) { side = cross(axis.xyz, vec3<f32>(0.0, 0.0, 1.0)); }
         let half_length = select(axis.w + size, axis.w, c.a > 1.05);
         w = p + axis.xyz * q.x * half_length + normalize(side) * q.y * size;
+        if (c.a > 1.25 && c.a < 1.35) {
+            let width = size * mix(4.0, 1.0, q.x * 0.5 + 0.5);
+            let mid = p + axis.xyz * q.x * half_length;
+            w = mid + normalize(side) * q.y * width;
+            let f = saturate((0.4 - width / max(distance(g.eye.xyz, mid), 1e-3)) / 0.2);
+            fade = f * f;
+        }
         if (c.a > 1.05 && c.a < 1.15) {
             let rd = size / max(distance(g.eye.xyz, p + axis.xyz * q.x * half_length), 1e-3);
             let f = saturate((0.04 - rd) / 0.02);
@@ -2825,6 +2833,11 @@ fn sprite_depth_gap(i: SO) -> f32 {
         let e = max(abs(i.q.x), abs(i.q.y));
         let k = select(pow(1.0 - e, 2.0) * 0.6, 1.0, e < 0.45);
         return vec4<f32>(i.c.rgb * k * select(0.35, 1.0, e < 0.45), 0.0);
+    }
+    if (i.c.a > 1.25 && i.c.a < 1.35) {
+        let uv = vec2<f32>(i.q.y, -i.q.x) * (0.5 - 0.5 / 128.0) + 0.5;
+        let cone = textureSampleLevel(shield_cone_t, sky_s, uv, 0.0);
+        return vec4<f32>(i.c.rgb * cone.rgb * cone.a, 0.0);
     }
     if (i.c.a > 1.05 && i.c.a < 1.25) {
         // RenderTrails uses U across the strip and both materials flip V along it.
@@ -3489,6 +3502,7 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
             tex_entry(42, true),
             tex_entry(43, true),
             tex_entry(44, true),
+            tex_entry(45, true),
             wgpu::BindGroupLayoutEntry {
                 binding: 23,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3931,6 +3945,7 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
         tex2d(img.width(), img.height(), wgpu::TextureFormat::Rgba8UnormSrgb, img.as_raw())
     };
     let flare_view = particle_rgba("materials/particle/yellowflare.png");
+    let shield_cone_view = particle_rgba("materials/particles/light_flare/point_spotlight_cone_seq0.png");
     let aura_beam_view = particle_rgba("materials/particle/beam_generic_7.png");
     // The ray profile and both aura colour lookups use generated 64-texel ramps.
     let aura_stops: [&[(f32, u8)]; 3] = [
@@ -4170,6 +4185,10 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
             wgpu::BindGroupEntry {
                 binding: 40,
                 resource: wgpu::BindingResource::TextureView(&sparks_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 45,
+                resource: wgpu::BindingResource::TextureView(&shield_cone_view),
             },
             wgpu::BindGroupEntry {
                 binding: 44,
