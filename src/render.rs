@@ -2524,7 +2524,8 @@ struct SO {
         }
         if (c.a > 1.05 && c.a < 1.15) {
             let rd = size / max(distance(g.eye.xyz, p + axis.xyz * q.x * half_length), 1e-3);
-            let f = saturate((0.04 - rd) / 0.02);
+            let end = select(0.04, 0.02, c.a > 1.11);
+            let f = saturate((end - rd) / (0.5 * end));
             fade = f * f;
         }
     } else {

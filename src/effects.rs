@@ -910,6 +910,66 @@ fn shield_break(pos: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
     }
 }
 
+/// ratking_ratshield_end_sparks.vpcf emits eight trails from the shield's
+/// transform at birth. Their velocity uses its local axes and gravity uses world Z.
+fn shield_break_sparks(
+    origin: [f32; 3],
+    orientation: [f64; 4],
+    age: f32,
+    seed: u32,
+    out: &mut Vec<Sprite>,
+) {
+    let rotate = |v: [f32; 3]| crate::bake::rotate(orientation, v.map(f64::from)).map(|c| c as f32);
+    for n in 0..8u32 {
+        // shortcut: the collection random stream is approximated by the seeded particle hash.
+        let h = |k: u32| hash(seed ^ n.wrapping_mul(0x9e37_79b9) ^ k.wrapping_mul(0xc2b2_ae35));
+        let life = 0.25 + 0.5 * h(0);
+        if age >= life {
+            continue;
+        }
+        let x = age / life;
+        let azimuth = std::f32::consts::TAU * (0.0001 + 0.9999 * h(1));
+        let (sin, cos) = azimuth.sin_cos();
+        let radius = sphere_radius(h(2), 0.0, 5.0);
+        let offset = rotate([radius * cos, radius * sin, 0.0]);
+        let mut pos = [0, 1, 2].map(|i| origin[i] + offset[i]);
+        pos[2] += 5.0 + 5.0 * h(3);
+        let speed = 50.0 + 150.0 * h(4);
+        let mut velocity = rotate([speed * cos, speed * sin, 50.0 + 300.0 * h(5)]);
+        let mut remaining = age;
+        while remaining > 0.0 {
+            let dt = remaining.min(1.0 / 30.0);
+            let drag = 0.9f32.powf(dt * 30.0);
+            velocity = velocity.map(|v| v * drag);
+            velocity[2] -= 800.0 * dt;
+            pos = [0, 1, 2].map(|i| pos[i] + dt * velocity[i]);
+            // C_OP_VectorNoise shifts both position fields, leaving velocity unchanged.
+            let u = pos.map(|v| v * 0.7);
+            let v = [0, 1, 2].map(|i| u[i] + [100000.5, 300000.25, 9000001.0][i]);
+            let w = [0, 1, 2].map(|i| v[i] + [110000.25, 310000.75, 9100000.0][i]);
+            let noise = [u, v, w].map(particle_noise);
+            pos = [0, 1, 2].map(|i| pos[i] + (6.0 * noise[i] - 3.0) * dt);
+            remaining -= dt;
+        }
+        let speed = velocity.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let len = ((0.1 + 0.1 * h(6)) * 0.5 * speed * (age / 0.1).min(1.0)).min(10.0);
+        // InterpolateRadius runs last and scales the initial radius.
+        let width = (1.0 + 4.0 * h(7)) * (1.0 - 0.9 * x) * 0.5;
+        let fade = ((x - 0.25) / 0.75).clamp(0.0, 1.0);
+        let lin = |c: f32| crate::vmat::srgb_to_linear(c / 255.0);
+        let rgb = [
+            [248.0, 249.0, 186.0],
+            [151.0, 191.0, 88.0],
+            [96.0, 137.0, 18.0],
+        ]
+        .map(|[a, b, end]| {
+            let start = lin(a + (b - a) * h(8));
+            (start + (lin(end) - start) * fade) * 45.0
+        });
+        trail(pos, velocity, len, 0.0, width.min(len), rgb, 1.12, out);
+    }
+}
+
 /// ratking_ratshield_end_core.vpcf emits one particle at the same attachment with
 /// two renderers: an additive muzzle flash, then an alpha-blended glow.
 fn shield_break_core(pos: [f32; 3], age: f32, seed: u32, out: &mut Vec<Sprite>) {
@@ -2680,6 +2740,11 @@ impl System {
                     if let Some(cp) = self.point(doc, ch, 1, t) {
                         shield_break(f(cp), age as f32, self.seed, out);
                         shield_break_core(f(cp), age as f32, self.seed, out);
+                    }
+                    if age < 0.75 && let Some(cp) = self.point(doc, ch, 1, start) {
+                        let orientation = ch.value(doc, self.points[1], "orientation", start)
+                            .and_then(|q| q.try_into().ok()).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                        shield_break_sparks(f(cp), orientation, age as f32, self.seed.wrapping_add(129), out);
                     }
                 }
                 Kind::ShieldStart => {
