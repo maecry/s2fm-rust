@@ -5217,16 +5217,20 @@ fn render_scene(doc: &Doc, out: &Path, assets: &Path, mut viewport: Option<&mut 
                     loop {
                         let job = rx.lock().map_err(|e| e.to_string())?.recv();
                         let Ok((path, rgba)) = job else { return Ok(()) };
-                        let img = image::RgbaImage::from_raw(w, h, rgba).ok_or("bad frame size")?;
-                        let rgb = image::DynamicImage::ImageRgba8(img).into_rgb8();
+                        let width = u16::try_from(w).map_err(|_| "frame too wide for JPEG")?;
+                        let height = u16::try_from(h).map_err(|_| "frame too tall for JPEG")?;
                         let file = std::fs::File::create(&path)
                             .map_err(|e| format!("{}: {e}", path.display()))?;
-                        image::codecs::jpeg::JpegEncoder::new_with_quality(
-                            std::io::BufWriter::new(file),
-                            92,
-                        )
-                        .encode_image(&rgb)
-                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                        let mut writer = std::io::BufWriter::new(file);
+                        // Match the quantization, chroma sampling and density of SFM's JPEG export.
+                        let mut encoder = jpeg_encoder::Encoder::new(&mut writer, 75);
+                        encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_0);
+                        encoder.set_density(jpeg_encoder::PixelDensity::dpi(96));
+                        encoder
+                            .encode(&rgba, width, height, jpeg_encoder::ColorType::Rgba)
+                            .map_err(|e| format!("{}: {e}", path.display()))?;
+                        std::io::Write::flush(&mut writer)
+                            .map_err(|e| format!("{}: {e}", path.display()))?;
                     }
                 })
             })

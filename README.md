@@ -41,6 +41,24 @@ s2fm render  <session.dmx> <out-dir> --assets <dir> [--check]
     Place it beside the diorama GLB. The renderer replays the flag from the start of the
     shot when you export selected frames or seek in the viewport.
 
+## Short Video Maker integration
+
+Build with `cargo build --release --features render --locked`. In the companion
+`short-video-maker` checkout, the spotlight plate scripts use this binary by default.
+Set the `S2FM` environment variable to the full executable path if the renderer
+checkout is outside `G:\Projects\S2FM-rust`. From the video-maker checkout:
+
+```powershell
+python tools/sfm/render_shots.py projects/ratking-spotlight --source ratking-swarm --draft
+```
+
+The pipeline publishes JPEG plates starting at frame 4 and matching tracking JSON.
+Use `--engine sfm --output <separate-directory>` to generate native comparison plates.
+Rat King's armor-break flash, sparks and detached shield piece are implemented.
+The shield piece reduced mean grid error from 0.12126121 to 0.12036165 across
+15 sampled armor frames. The cape silhouette still differs on frame 488, and
+visual parity across the five guide shots is unverified.
+
 ## Editor
 
 `editor/` holds `s2fm-editor`, an SFM-style GUI (egui) for editing `shot.json`. It is a
